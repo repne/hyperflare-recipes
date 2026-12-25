@@ -88,6 +88,12 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with
     `--steering-sidecar`).
+  - `--isoindex` (`--isoindex-precision {int6,int4}`,
+    `--isoindex-calibration-dataset PATH`, `--isoindex-z Z`): enables the
+    SM120/SM121 IsoIndex bit-plane sparse-attention indexer for `qwen4-35b-a3b`
+    target QSA layers, switching KV pages to 128 tokens and calibrating
+    per-layer `.safetensors` dual gauges during export. See
+    [Qwen4 IsoIndex sparse-attention indexer](#qwen4-isoindex-sparse-attention-indexer).
   - `--steering-sidecar PATH`: loads a safetensors file for attention-output
     steering. Set `core_parameters.steering_scale` per request in `[0, 1]`.
     Zero leaves the output unchanged. On standalone decode and speculative
@@ -161,6 +167,83 @@ Schema v1 retains rank 2, a nonnegative finite scalar without an upper bound,
 and no separate read basis. Without a version or format tag, a file matching
 that layout in every layer uses v1 rules. Replacing the sidecar at the same
 path changes the target weight identity for `--reuse-weights`.
+
+### Qwen4 IsoIndex sparse-attention indexer
+
+`--isoindex` replaces the BF16 compressed-key scanner (`64.0 B/tok/layer`,
+`640.0 B/tok` across Qwen4-35B-A3B's 10 target QSA layers) with the SM120/SM121
+CuTeDSL bit-plane indexer (`b12x.attention.isoindex`). Target QSA layers store
+128-token KV pages (`32` four-token key groups per page) in separated 2-bit
+coarse MSB planes (`8.50 B/tok/layer` including FP16 RMS scale) and 4-bit
+(`int6` / `2+4b`, `24.50 B/tok/layer`) or 2-bit (`int4` / `2+2b`,
+`16.50 B/tok/layer`) residual LSB planes. Draft QSA layers (classic MTP layer
+40) remain on native QSA at 128 tokens per page.
+
+During preparation, IsoIndex automatically calibrates per-layer Mean-Centered
+Block Bures-Wasserstein dual gauges from the bundled multi-domain dataset
+(`hyperflare_recipes/recipes/qwen38/assets/isoindex_calibration_mix.jsonl.gz`,
+32 documents, 339,068 Qwen4 tokens) unless `--isoindex-calibration-dataset PATH`
+supplies a custom `.jsonl` or `.jsonl.gz` corpus. Calibrated gauges are
+validated and cached atomically as `isoindex_gauge_v1` `.safetensors` files
+under `<kernel_cache>/isoindex/`, keyed by checkpoint headers, config digest,
+and calibration corpus SHA-256. Custom datasets whose documents do not carry
+standard domain tags (`prose`, `code`, `chat_tools`, `math`, `multilingual`)
+fall back to sample-count pooling across all documents.
+
+#### CLI options (`Qwen4Parameters`)
+
+All secondary flags require `--isoindex`. Planning also requires SM120/SM121
+GPUs and 128-aligned checkpoint context and `--prefill-chunk`.
+
+| Flag | Values / Metavar | Default | Behavior |
+|---|---|---|---|
+| `--isoindex` | boolean | `off` | Enables IsoIndex on all 10 target QSA layers (`int6` / `2+4b`, `z=1.0`), switches KV page size to 128 tokens, and calibrates/caches per-layer `.safetensors` dual gauges during export. |
+| `--isoindex-precision` | `{int6,int4}` | `int6` | Selects compressed-key bit-plane precision: `int6` (`2+4b`, 64 quantization levels, `24.5 B/tok/layer`, `245.0 B/tok` across 10 layers) or `int4` (`2+2b`, 16 levels, `16.5 B/tok/layer`, `165.0 B/tok` across 10 layers). |
+| `--isoindex-calibration-dataset` | `PATH` | bundled mix | Custom `.jsonl` or `.jsonl.gz` calibration dataset (each line containing a `'text'` field and optional `'domain'` field) used for export-time gauge calibration and hashed into the gauge cache key. |
+| `--isoindex-z` | `Z` (`float > 0`) | `1.0` | Pass-1 Bachelier-Stein screening interval half-width `z` in `[mu_S - z * sigma_S, mu_S + z * sigma_S]`: larger `z` sends more boundary groups to Pass-2 LSB refinement for higher recall. |
+
+#### Paper presets
+
+The IsoIndex paper defines three operating points (`IsoBal`, `IsoAcc`,
+`IsoFast`) over `(precision, z)`. Each maps directly to the orthogonal CLI
+flags above:
+
+| Paper Preset | Precision (`lsb_bits`) | `z` | 10-Layer Indexer Footprint | CLI Invocation |
+|---|---|---:|---:|---|
+| `IsoBal` (default) | `int6` (`2+4b`, `lsb_bits=4`) | `1.0` | `245.0 B/tok` (`-61.7%` vs. BF16 QSA) | `--isoindex` |
+| `IsoAcc` | `int6` (`2+4b`, `lsb_bits=4`) | `1.5` | `245.0 B/tok` (`-61.7%` vs. BF16 QSA) | `--isoindex --isoindex-z 1.5` |
+| `IsoFast` | `int4` (`2+2b`, `lsb_bits=2`) | `1.0` | `165.0 B/tok` (`-74.2%` vs. BF16 QSA) | `--isoindex --isoindex-precision int4` |
+
+#### Pass-1 screening trade-off (`--isoindex-z`)
+
+Pass 1 scores every 4-token key group from the 2-bit MSB plane alone and splits
+groups into `Certain` (admitted directly into top-K without reading LSB
+planes), `Pruned` (discarded immediately), and `Survivors` (refined in Pass 2
+from the LSB plane). Reference sensitivity from the IsoIndex paper's 256K
+GovReport ablation (`int6` / `2+4b`, 512-group / 2,048-token budget):
+
+| `z` | Survivors (`%` refined in Pass 2) | `Recall@512` (`%`) | `Certain` Budget (`%`) | `Certain` Precision (`%`) |
+|---:|---:|---:|---:|---:|
+| `0.50` | `1.14` | `92.91` | `50.88` | `93.29` |
+| `0.75` | `1.87` | `96.24` | `36.22` | `97.43` |
+| `1.00` (`IsoBal` / `IsoFast`) | `2.78` | `97.41` | `26.21` | `99.31` |
+| `1.25` | `3.96` | `97.75` | `18.92` | `99.86` |
+| `1.50` (`IsoAcc`) | `5.48` | `97.83` | `13.73` | `99.99` |
+| `2.00` | `9.91` | `97.84` | `7.19` | `100.00` |
+
+#### Qualification scope
+
+Verified on `local-inference-lab/Qwen4-35B-A3B-NVFP4` (`--language-model-only`,
+`autotune_effort="off"`, `z=1.0`, auto-calibrated dual gauges) on SM120
+(`RTX PRO 6000 Blackwell`): compiled `TP=1 --no-mtp` and `TP=2 --no-mtp` decode
+up to `524,288` tokens (`1.615x` at `TP=1, B=1, 524K`; `1.325x`/`1.343x` at
+`TP=2, B=1, 524K`), compiled `TP=1 MTP-5` round latency up to `262,144` tokens,
+compiled `TP=1` `32K–256K` `NIAH-S`/`NIAH-MV`/`RULER-VT` (`59/60` checks vs.
+`58/60` baseline), and `TP=1` `scored_prefill4096` (`compile_decoder=False`)
+teacher-forced perplexity across `655,352` held-out tokens (`ΔPPL = -0.0528%`
+for `int6`, `-0.0222%` for `int4` at `pos >= 4,096`). End-to-end
+`ignition export` / `flare run` serving, `TP=2 MTP-5`, `TP=4`, multimodal
+(`language_model_only=False`), and `z != 1.0` sweeps remain unrun.
 
 ### Qwen4 Tether on one GPU
 

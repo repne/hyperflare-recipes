@@ -125,11 +125,7 @@ class ModelWeights:
              steering_sidecar: str | None = None,
              online_mxfp8: bool = False,
              target_head_quantization: str | None = None,
-             language_model_only: bool = False,
-             isoindex_mode: str | None = None,
-             isoindex_gauges: str | None = None,
-             isoindex_identity_gauge: bool = False,
-             isoindex_z: float = 1.0) -> ModelWeights:
+             language_model_only: bool = False) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -144,8 +140,6 @@ class ModelWeights:
         if expert_scale_compression is not None:
             if capability not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")
-        if isoindex_mode is not None and capability not in ((12, 0), (12, 1)):
-            raise ValueError("isoindex requires SM120/121 GPUs")
         free_bytes, _ = device_memory_info(device)
         excluded = excluded_weight_components(language_model_only=language_model_only)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
@@ -268,23 +262,9 @@ class ModelWeights:
         steering = None if steering_sidecar is None else SteeringSidecar.load(
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
         )
-        isoindex_sidecar = None
-        if isoindex_mode is not None:
-            from .isoindex import IsoIndexSidecar, lsb_bits_for_mode
-
-            lsb_bits = lsb_bits_for_mode(isoindex_mode)
-            assert lsb_bits is not None
-            isoindex_sidecar = IsoIndexSidecar.load(
-                lsb_bits=lsb_bits,
-                z_param=isoindex_z,
-                device=device,
-                qsa_layers=g.qsa_layers,
-                gauges_path=isoindex_gauges,
-                identity_gauge=isoindex_identity_gauge,
-            )
         return cls(tree, tuple(layers), vision,
                    allocated_tensor_bytes(device) - before, shard, g, steering, packed_head,
-                   "a16" if force_dense_a16 else "auto", isoindex_sidecar)
+                   "a16" if force_dense_a16 else "auto", None)
 
 
 @dataclass(frozen=True)

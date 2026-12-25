@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from hashlib import file_digest
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -32,8 +31,19 @@ if TYPE_CHECKING:
 
 ISOINDEX_PAGE_TOKENS = 128
 ISOINDEX_MODES = ("2+4b", "2+2b")
+ISOINDEX_PRECISIONS = ("int6", "int4")
+_PRECISION_TO_MODE = {"int6": "2+4b", "int4": "2+2b"}
 # Ten QSA layers x (~33.25 KiB gauge tensors) + ~1 KiB shared lookup tables.
 _ESTIMATED_GAUGE_WEIGHT_BYTES = 10 * 34_048 + 1024
+
+
+def mode_for_precision(precision: str) -> str:
+    mode = _PRECISION_TO_MODE.get(precision)
+    if mode is None:
+        raise ValueError(
+            f"unsupported IsoIndex precision {precision!r}; expected one of {ISOINDEX_PRECISIONS}"
+        )
+    return mode
 
 
 def lsb_bits_for_mode(mode: str | None) -> int | None:
@@ -79,70 +89,127 @@ def isoindex_total_page_bytes(
 
 @dataclass(frozen=True)
 class IsoIndexParameters(ParameterGroup):
-    """CLI parameters and planning adjustments for Qwen4-35B-A3B IsoIndex."""
+    """CLI parameters and planning adjustments for Qwen4-35B-A3B IsoIndex.
 
-    mode: str | None = param(
-        None,
+    IsoIndex replaces Qwen Sparse Attention (QSA) BF16 compressed-key scanning
+    (64.0 B/tok/layer) across all ten target QSA layers on SM120/SM121 with
+    nested 2-bit coarse MSB plus 4-bit (``int6`` / ``2+4b``, 24.5 B/tok/layer)
+    or 2-bit (``int4`` / ``2+2b``, 16.5 B/tok/layer) residual LSB bit-planes on
+    128-token KV pages, rotated into per-layer Mean-Centered Block
+    Bures-Wasserstein dual gauges calibrated at export time.
+
+    Pass 1 evaluates a rectified-Gaussian score mean ``mu_S`` and cross-head
+    standard deviation ``sigma_S`` per 4-token key group and builds the
+    two-sided screening interval ``[L, U] = clamp(mu_S +/- z * sigma_S, 0, 65504)``.
+    Groups with ``L > tau_U`` enter top-K directly (Certain), groups with
+    ``U < tau_L`` are pruned without reading LSB planes, and boundary groups
+    (Survivors) are refined in Pass 2 using the LSB plane. Larger ``--isoindex-z``
+    widens the interval, refining more survivors for higher recall at modest
+    Pass-2 bandwidth cost.
+
+    Paper presets (mapped to orthogonal CLI flags):
+
+    ==========  =========  ========  =====  ==============  ========================================
+    Preset      Precision  Layout    z      10-layer B/tok  CLI invocation
+    ==========  =========  ========  =====  ==============  ========================================
+    IsoBal      int6       2+4b      1.0    245.0           --isoindex
+    IsoAcc      int6       2+4b      1.5    245.0           --isoindex --isoindex-z 1.5
+    IsoFast     int4       2+2b      1.0    165.0           --isoindex --isoindex-precision int4
+    ==========  =========  ========  =====  ==============  ========================================
+
+    Pass-1 screening sensitivity to ``--isoindex-z`` (paper 256K GovReport ablation,
+    ``int6`` / ``2+4b``, budget 512 groups / 2,048 tokens):
+
+    =====  =============  ==========  =============  =================
+    z      Survivors (%)  Recall@512  Certain (%)    Certain Prec. (%)
+    =====  =============  ==========  =============  =================
+    0.50   1.14           92.91       50.88          93.29
+    0.75   1.87           96.24       36.22          97.43
+    1.00   2.78           97.41       26.21          99.31
+    1.25   3.96           97.75       18.92          99.86
+    1.50   5.48           97.83       13.73          99.99
+    2.00   9.91           97.84        7.19         100.00
+    =====  =============  ==========  =============  =================
+    """
+
+    enabled: bool = param(
+        False,
         flag="--isoindex",
-        choices=ISOINDEX_MODES,
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
-        help="enable IsoIndex CuTeDSL bit-plane indexer for Qwen4-35B-A3B target QSA layers "
-             "(2+4b = 24.5 B/tok, 2+2b = 16.5 B/tok); calibrates per-layer gauges (.safetensors) "
-             "during export from the bundled multi-domain dataset unless --isoindex-gauges or "
-             "--isoindex-identity-gauge is passed; sets KV page size to 128 tokens",
-        status_label=lambda v: f"IsoIndex {v}" if v else None,
+        help="enable IsoIndex CuTeDSL bit-plane sparse indexer for Qwen4-35B-A3B target QSA "
+             "layers (defaults to paper IsoBal preset: int6 / 2+4b, 24.5 B/tok/layer, z=1.0); "
+             "auto-calibrates and caches per-layer dual gauges (.safetensors) during export from "
+             "the bundled multi-domain dataset (or --isoindex-calibration-dataset PATH); sets KV "
+             "page size to 128 tokens; requires SM120/SM121 GPUs",
     )
-    gauges: str | None = param(
+    precision: str = param(
+        "int6",
+        flag="--isoindex-precision",
+        choices=ISOINDEX_PRECISIONS,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="int6",
+        help="IsoIndex compressed-key bit-plane precision: int6 (2+4b, 64 levels, 24.5 B/tok/layer; "
+             "paper IsoBal/IsoAcc) or int4 (2+2b, 16 levels, 16.5 B/tok/layer; paper IsoFast); "
+             "requires --isoindex",
+    )
+    calibration_dataset: str | None = param(
         None,
-        flag="--isoindex-gauges",
+        flag="--isoindex-calibration-dataset",
         metavar="PATH",
         value_type=str,
         group="advanced options",
         scope=ParameterScope.TARGET_WEIGHT,
-        help="override export-time calibration with a precomputed per-layer IsoIndex dual gauge "
-             "file (.safetensors or .pt) covering all ten Qwen4-35B-A3B QSA layers",
-    )
-    identity_gauge: bool = param(
-        False,
-        flag="--isoindex-identity-gauge",
-        group="advanced options",
-        scope=ParameterScope.TARGET_WEIGHT,
-        help="explicitly opt into an uncalibrated identity dual gauge (mutually exclusive with "
-             "--isoindex-gauges; intended for research or bringup only)",
-        status_label=lambda v: "IsoIndex identity gauge" if v else None,
+        help="override the bundled multi-domain calibration dataset with a custom .jsonl or "
+             ".jsonl.gz file (each line containing a 'text' field and optional 'domain' field) "
+             "for export-time IsoIndex dual-gauge calibration; hashed into the gauge cache key; "
+             "requires --isoindex",
     )
     z_param: float = param(
         1.0,
         flag="--isoindex-z",
+        metavar="Z",
         value_type=float,
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
         default_label="1.0",
-        help="Bachelier-Stein two-sided screening safety factor z (> 0) for IsoIndex",
+        help="Pass-1 Bachelier-Stein screening half-width z (> 0) in [mu +/- z*sigma]: larger z "
+             "sends more boundary candidates to Pass-2 refinement for higher recall (1.0 = paper "
+             "IsoBal/IsoFast, 1.5 = paper IsoAcc); requires --isoindex",
     )
 
     @property
-    def enabled(self) -> bool:
-        return self.mode is not None
+    def mode(self) -> str | None:
+        if not self.enabled:
+            return None
+        return mode_for_precision(self.precision)
 
     @property
     def lsb_bits(self) -> int | None:
         return lsb_bits_for_mode(self.mode)
 
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        del context
+        if not self.enabled:
+            return []
+        return [f"IsoIndex {self.precision} ({self.mode})"]
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if not self.enabled:
-            if self.gauges is not None:
-                raise UsageError("--isoindex-gauges requires --isoindex {2+4b,2+2b}")
-            if self.identity_gauge:
-                raise UsageError("--isoindex-identity-gauge requires --isoindex {2+4b,2+2b}")
+            if "--isoindex-precision" in context.explicit_flags or self.precision != "int6":
+                raise UsageError("--isoindex-precision requires --isoindex")
+            if self.calibration_dataset is not None:
+                raise UsageError("--isoindex-calibration-dataset requires --isoindex")
             if "--isoindex-z" in context.explicit_flags:
-                raise UsageError("--isoindex-z requires --isoindex {2+4b,2+2b}")
+                raise UsageError("--isoindex-z requires --isoindex")
             return
 
-        if self.mode not in ISOINDEX_MODES:
-            raise UsageError(f"--isoindex must be one of {ISOINDEX_MODES}, got {self.mode!r}")
+        if self.precision not in ISOINDEX_PRECISIONS:
+            raise UsageError(
+                f"--isoindex-precision must be one of {ISOINDEX_PRECISIONS}, got {self.precision!r}"
+            )
         if (
             not isinstance(self.z_param, (int, float))
             or isinstance(self.z_param, bool)
@@ -153,20 +220,20 @@ class IsoIndexParameters(ParameterGroup):
         if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
             raise UsageError("--isoindex requires SM120/SM121 GPUs")
 
-        if self.gauges is not None and self.identity_gauge:
-            raise UsageError("choose either --isoindex-gauges PATH or --isoindex-identity-gauge, not both")
-        if self.gauges is not None:
-            gauge_path = Path(self.gauges).expanduser()
-            if not gauge_path.is_file():
-                raise UsageError(f"--isoindex-gauges file does not exist: {gauge_path}")
-        elif not self.identity_gauge:
+        if self.calibration_dataset is not None:
+            dataset_path = Path(self.calibration_dataset).expanduser()
+            if not dataset_path.is_file():
+                raise UsageError(
+                    f"--isoindex-calibration-dataset file does not exist: {dataset_path}"
+                )
+        else:
             from .isoindex_calibration import calibration_corpus_path
 
             corpus_path = calibration_corpus_path()
             if not corpus_path.is_file():
                 raise UsageError(
                     f"bundled IsoIndex calibration dataset is missing at {corpus_path}; "
-                    "pass --isoindex-gauges PATH to supply precomputed gauges"
+                    "pass --isoindex-calibration-dataset PATH to supply one"
                 )
 
         if (
@@ -253,29 +320,23 @@ class IsoIndexParameters(ParameterGroup):
         entries = super().manifest_parameters(context)
         if not self.enabled:
             return entries
-        if self.gauges is not None:
-            path = Path(self.gauges).expanduser()
-            try:
-                with path.open("rb") as handle:
-                    digest = file_digest(handle, "sha256").hexdigest()
-            except OSError as exc:
-                raise UsageError(f"failed to read --isoindex-gauges file {path}: {exc}") from exc
-        elif self.identity_gauge:
-            digest = "identity"
-        else:
-            from .isoindex_calibration import (
-                CALIBRATION_VERSION,
-                calibration_corpus_path,
-                calibration_corpus_sha256,
-            )
+        from .isoindex_calibration import (
+            CALIBRATION_VERSION,
+            calibration_corpus_path,
+            calibration_corpus_sha256,
+        )
 
-            corpus = calibration_corpus_path()
-            try:
-                digest = f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256(corpus)}"
-            except OSError as exc:
-                raise UsageError(
-                    f"failed to read bundled IsoIndex calibration dataset {corpus}: {exc}"
-                ) from exc
+        corpus = (
+            calibration_corpus_path()
+            if self.calibration_dataset is None
+            else Path(self.calibration_dataset).expanduser()
+        )
+        try:
+            digest = f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256(corpus)}"
+        except OSError as exc:
+            raise UsageError(
+                f"failed to read IsoIndex calibration dataset {corpus}: {exc}"
+            ) from exc
         entries.extend(
             (
                 ("qwen4.isoindex_mode", ParameterScope.DEPLOYMENT, self.mode),
@@ -379,17 +440,11 @@ class IsoIndexSidecar:
         z_param: float,
         device: torch.device | str,
         qsa_layers: Iterable[int],
-        gauges_path: str | Path | None = None,
-        identity_gauge: bool = False,
+        gauges_path: str | Path,
     ) -> IsoIndexSidecar:
-        if (gauges_path is not None) == bool(identity_gauge):
-            raise ValueError(
-                "IsoIndexSidecar.load requires exactly one of gauges_path or identity_gauge=True"
-            )
         import torch
         from b12x.attention import isoindex as b12x_isoindex
         from b12x.attention.isoindex._gauges import (
-            build_identity_gauge,
             gauge_file_sha256,
             load_gauges,
         )
@@ -397,13 +452,9 @@ class IsoIndexSidecar:
 
         target_layers = tuple(int(layer) for layer in qsa_layers)
         dev = torch.device(device)
-        if gauges_path is not None:
-            resolved = Path(gauges_path).expanduser()
-            loaded = load_gauges(resolved, expected_layers=target_layers, device="cpu")
-            digest = gauge_file_sha256(resolved)
-        else:
-            loaded = {layer: build_identity_gauge("cpu") for layer in target_layers}
-            digest = "identity"
+        resolved = Path(gauges_path).expanduser()
+        loaded = load_gauges(resolved, expected_layers=target_layers, device="cpu")
+        digest = gauge_file_sha256(resolved)
 
         def persist(tensor: torch.Tensor) -> torch.Tensor:
             cpu_tensor = tensor.contiguous()

@@ -97,9 +97,9 @@ def _gpu(capability: tuple[int, int]):
     return SimpleNamespace(capability=capability)
 
 
-def test_isoindex_cli_validation_and_strict_gauge_requirement(tmp_path):
-    gauge_file = tmp_path / "gauges.pt"
-    gauge_file.write_bytes(b"placeholder")
+def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
+    custom_dataset = tmp_path / "custom_cal.jsonl"
+    custom_dataset.write_text('{"text": "sample calibration text"}\n', encoding="utf-8")
     model = ResolvedModel(RECIPE, RECIPE.checkpoints[0], None)
 
     args = parse_args(
@@ -108,9 +108,8 @@ def test_isoindex_cli_validation_and_strict_gauge_requirement(tmp_path):
             "qwen4-35b-a3b",
             "--language-model-only",
             "--isoindex",
-            "2+4b",
-            "--isoindex-gauges",
-            str(gauge_file),
+            "--isoindex-calibration-dataset",
+            str(custom_dataset),
             "--isoindex-z",
             "1.15",
         ],
@@ -118,10 +117,10 @@ def test_isoindex_cli_validation_and_strict_gauge_requirement(tmp_path):
     )
     params = preparation.resolve_parameters(model, args)
     assert params.isoindex.enabled
+    assert params.isoindex.precision == "int6"
     assert params.isoindex.mode == "2+4b"
     assert params.isoindex.lsb_bits == 4
-    assert params.isoindex.gauges == str(gauge_file)
-    assert not params.isoindex.identity_gauge
+    assert params.isoindex.calibration_dataset == str(custom_dataset)
     assert params.isoindex.z_param == pytest.approx(1.15)
 
     ctx = ParameterContext(
@@ -131,52 +130,87 @@ def test_isoindex_cli_validation_and_strict_gauge_requirement(tmp_path):
         defaults=RECIPE.parameters,
         gpus=(_gpu((12, 0)),),
         world_size=1,
-        explicit_flags=frozenset({"--isoindex", "--isoindex-gauges", "--isoindex-z"}),
+        explicit_flags=frozenset({"--isoindex", "--isoindex-calibration-dataset", "--isoindex-z"}),
     )
     params.validate(ctx)
     assert params.adjust_page_tokens(64, ctx) == 128
+    assert params.isoindex.status_parts(ctx) == ["IsoIndex int6 (2+4b)"]
+    assert params.isoindex.reproduction_args(ctx) == [
+        "--isoindex",
+        "--isoindex-calibration-dataset",
+        str(custom_dataset),
+        "--isoindex-z",
+        "1.15",
+    ]
 
-    # Default export-time calibration works without --isoindex-gauges or --isoindex-identity-gauge.
+    # Default export-time calibration works with bare --isoindex (defaults to int6 / 2+4b).
     auto_args = parse_args(
-        ["export", "qwen4-35b-a3b", "--language-model-only", "--isoindex", "2+4b"],
+        ["export", "qwen4-35b-a3b", "--language-model-only", "--isoindex"],
         recipes=recipes(),
     )
     auto_params = preparation.resolve_parameters(model, auto_args)
     assert auto_params.isoindex.enabled
-    assert auto_params.isoindex.gauges is None
-    assert not auto_params.isoindex.identity_gauge
-    auto_params.validate(
-        replace(ctx, root=auto_params, explicit_flags=frozenset({"--isoindex"}))
-    )
+    assert auto_params.isoindex.precision == "int6"
+    assert auto_params.isoindex.mode == "2+4b"
+    assert auto_params.isoindex.calibration_dataset is None
+    auto_ctx = replace(ctx, root=auto_params, explicit_flags=frozenset({"--isoindex"}))
+    auto_params.validate(auto_ctx)
+    assert auto_params.isoindex.reproduction_args(auto_ctx) == ["--isoindex"]
 
-    # Explicit identity gauge opt-in works on SM121.
-    id_params = replace(
-        params,
-        isoindex=IsoIndexParameters(mode="2+2b", gauges=None, identity_gauge=True, z_param=1.0),
+    # Optional --isoindex-precision int4 selects 2+2b and works on SM121.
+    int4_args = parse_args(
+        [
+            "export",
+            "qwen4-35b-a3b",
+            "--language-model-only",
+            "--isoindex",
+            "--isoindex-precision",
+            "int4",
+        ],
+        recipes=recipes(),
     )
-    id_params.validate(replace(ctx, root=id_params, gpus=(_gpu((12, 1)),)))
-
-    # Passing both gauges and identity_gauge must fail.
-    both_gauges = replace(
-        params,
-        isoindex=IsoIndexParameters(mode="2+4b", gauges=str(gauge_file), identity_gauge=True),
+    int4_params = preparation.resolve_parameters(model, int4_args)
+    assert int4_params.isoindex.enabled
+    assert int4_params.isoindex.precision == "int4"
+    assert int4_params.isoindex.mode == "2+2b"
+    assert int4_params.isoindex.lsb_bits == 2
+    int4_ctx = replace(
+        ctx,
+        root=int4_params,
+        gpus=(_gpu((12, 1)),),
+        explicit_flags=frozenset({"--isoindex", "--isoindex-precision"}),
     )
-    with pytest.raises(UsageError, match="not both"):
-        both_gauges.validate(replace(ctx, root=both_gauges))
+    int4_params.validate(int4_ctx)
+    assert int4_params.isoindex.status_parts(int4_ctx) == ["IsoIndex int4 (2+2b)"]
+    assert int4_params.isoindex.reproduction_args(int4_ctx) == [
+        "--isoindex",
+        "--isoindex-precision",
+        "int4",
+    ]
 
-    # Non-existent gauge path fails.
+    # Disabled status_parts and reproduction_args are empty.
+    off_params = replace(params, isoindex=IsoIndexParameters())
+    off_ctx = replace(ctx, root=off_params, explicit_flags=frozenset())
+    assert off_params.isoindex.status_parts(off_ctx) == []
+    assert off_params.isoindex.reproduction_args(off_ctx) == []
+
+    # Non-existent calibration dataset path fails.
     bad_path = replace(
         params,
-        isoindex=IsoIndexParameters(mode="2+4b", gauges=str(tmp_path / "missing.pt")),
+        isoindex=IsoIndexParameters(enabled=True, calibration_dataset=str(tmp_path / "missing.jsonl")),
     )
     with pytest.raises(UsageError, match="does not exist"):
         bad_path.validate(replace(ctx, root=bad_path))
 
     # Sub-flags without --isoindex must fail.
     for bad_iso, flags in (
-        (IsoIndexParameters(mode=None, gauges=str(gauge_file)), frozenset({"--isoindex-gauges"})),
-        (IsoIndexParameters(mode=None, identity_gauge=True), frozenset({"--isoindex-identity-gauge"})),
-        (IsoIndexParameters(mode=None, z_param=1.5), frozenset({"--isoindex-z"})),
+        (IsoIndexParameters(enabled=False, precision="int4"), frozenset({"--isoindex-precision"})),
+        (IsoIndexParameters(enabled=False, precision="int6"), frozenset({"--isoindex-precision"})),
+        (
+            IsoIndexParameters(enabled=False, calibration_dataset=str(custom_dataset)),
+            frozenset({"--isoindex-calibration-dataset"}),
+        ),
+        (IsoIndexParameters(enabled=False, z_param=1.5), frozenset({"--isoindex-z"})),
     ):
         bad_root = replace(params, isoindex=bad_iso)
         with pytest.raises(UsageError, match="requires --isoindex"):
@@ -186,7 +220,7 @@ def test_isoindex_cli_validation_and_strict_gauge_requirement(tmp_path):
     for bad_z in (0.0, -0.5, float("nan"), float("inf")):
         bad_root = replace(
             params,
-            isoindex=IsoIndexParameters(mode="2+4b", identity_gauge=True, z_param=bad_z),
+            isoindex=IsoIndexParameters(enabled=True, z_param=bad_z),
         )
         with pytest.raises(UsageError, match="--isoindex-z"):
             bad_root.validate(replace(ctx, root=bad_root))
@@ -204,13 +238,13 @@ def test_isoindex_cli_validation_and_strict_gauge_requirement(tmp_path):
         bad_chunk_root.validate(replace(ctx, root=bad_chunk_root))
 
 
-@pytest.mark.parametrize("mode,lsb_bits,expected_idx_page_bytes", [
-    ("2+4b", 4, 3136),
-    ("2+2b", 2, 2112),
+@pytest.mark.parametrize("precision,lsb_bits,expected_idx_page_bytes", [
+    ("int6", 4, 3136),
+    ("int4", 2, 2112),
 ])
 @pytest.mark.parametrize("world_size", [1, 2, 4])
 @pytest.mark.parametrize("lmo", [True, False])
-def test_isoindex_rank_cost_and_page_accounting(mode, lsb_bits, expected_idx_page_bytes, world_size, lmo):
+def test_isoindex_rank_cost_and_page_accounting(precision, lsb_bits, expected_idx_page_bytes, world_size, lmo):
     local_kv_heads = max(1, G.num_key_value_heads // world_size)
     expected_layer_bytes = 2 * (128 * local_kv_heads * 256) + expected_idx_page_bytes
     assert isoindex_target_layer_page_bytes(world_size=world_size, lsb_bits=lsb_bits) == expected_layer_bytes
@@ -223,7 +257,7 @@ def test_isoindex_rank_cost_and_page_accounting(mode, lsb_bits, expected_idx_pag
         RECIPE.parameters,
         speculation=None,
         vision=vision,
-        isoindex=IsoIndexParameters(mode=mode, identity_gauge=True),
+        isoindex=IsoIndexParameters(enabled=True, precision=precision),
     )
     plain_ctx = ParameterContext(
         recipe=RECIPE,
@@ -252,7 +286,7 @@ def test_isoindex_rank_cost_and_page_accounting(mode, lsb_bits, expected_idx_pag
         RECIPE.parameters,
         speculation=replace(RECIPE.parameters.speculation, method="mtp", draft_tokens=7),
         vision=vision,
-        isoindex=IsoIndexParameters(mode=mode, identity_gauge=True),
+        isoindex=IsoIndexParameters(enabled=True, precision=precision),
     )
     mtp_ctx = ParameterContext(
         recipe=RECIPE,
@@ -281,7 +315,7 @@ def test_isoindex_rank_cost_and_page_accounting(mode, lsb_bits, expected_idx_pag
             RECIPE.parameters,
             speculation=replace(RECIPE.parameters.speculation, method="tether", draft_tokens=7),
             vision=vision,
-            isoindex=IsoIndexParameters(mode=mode, identity_gauge=True),
+            isoindex=IsoIndexParameters(enabled=True, precision=precision),
         )
         tether_ctx = ParameterContext(
             recipe=RECIPE,
@@ -307,13 +341,17 @@ def test_isoindex_rank_cost_and_page_accounting(mode, lsb_bits, expected_idx_pag
 
 
 def test_isoindex_manifest_parameters_and_weights_bytes(tmp_path):
-    gauge_file = tmp_path / "gauges.pt"
-    payload = b"isoindex-test-gauge-bytes"
-    gauge_file.write_bytes(payload)
+    custom_dataset = tmp_path / "custom_cal.jsonl"
+    custom_dataset.write_text('{"text": "custom calibration payload"}\n', encoding="utf-8")
 
     params = replace(
         RECIPE.parameters,
-        isoindex=IsoIndexParameters(mode="2+4b", gauges=str(gauge_file), z_param=1.25),
+        isoindex=IsoIndexParameters(
+            enabled=True,
+            precision="int6",
+            calibration_dataset=str(custom_dataset),
+            z_param=1.25,
+        ),
     )
     ctx = ParameterContext(
         recipe=RECIPE,
@@ -325,29 +363,26 @@ def test_isoindex_manifest_parameters_and_weights_bytes(tmp_path):
     entries = {name: value for name, _, value in params.manifest_parameters(ctx)}
     assert entries["qwen4.isoindex_mode"] == "2+4b"
     assert entries["qwen4.isoindex_z"] == pytest.approx(1.25)
-    assert entries["qwen4.isoindex_gauges_sha256"] == b12x_isoindex.gauge_file_sha256(gauge_file)
+    assert entries["qwen4.isoindex_gauges_sha256"] == (
+        f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256(custom_dataset)}"
+    )
 
     base_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, RECIPE.parameters)
     iso_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, params)
     assert iso_weights > base_weights
 
-    id_params = replace(
-        RECIPE.parameters,
-        isoindex=IsoIndexParameters(mode="2+2b", identity_gauge=True, z_param=1.0),
-    )
-    id_entries = {name: value for name, _, value in id_params.manifest_parameters(replace(ctx, root=id_params))}
-    assert id_entries["qwen4.isoindex_gauges_sha256"] == "identity"
-
     auto_params = replace(
         RECIPE.parameters,
-        isoindex=IsoIndexParameters(mode="2+4b", gauges=None, identity_gauge=False, z_param=1.0),
+        isoindex=IsoIndexParameters(enabled=True, precision="int4", calibration_dataset=None, z_param=1.0),
     )
     auto_entries = {
         name: value for name, _, value in auto_params.manifest_parameters(replace(ctx, root=auto_params))
     }
+    assert auto_entries["qwen4.isoindex_mode"] == "2+2b"
     assert auto_entries["qwen4.isoindex_gauges_sha256"] == (
         f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256()}"
     )
+    assert auto_entries["qwen4.isoindex_gauges_sha256"] != entries["qwen4.isoindex_gauges_sha256"]
 
 
 @pytest.mark.parametrize("lsb_bits,lsb_cols", [(4, 64), (2, 32)])
@@ -505,32 +540,24 @@ def test_isoindex_qsa_state_contract_and_disposable_ranges(lsb_bits, expected_id
     assert prepared_contract["cache"]["codec_layout"]["fields"]
 
 
-def test_isoindex_sidecar_load_identity_and_real_gauges_cpu():
-    with pytest.raises(ValueError, match="exactly one"):
-        IsoIndexSidecar.load(lsb_bits=4, z_param=1.0, device="cpu", qsa_layers=G.qsa_layers)
-    with pytest.raises(ValueError, match="exactly one"):
-        IsoIndexSidecar.load(
-            lsb_bits=4,
-            z_param=1.0,
-            device="cpu",
-            qsa_layers=G.qsa_layers,
-            gauges_path="unused.pt",
-            identity_gauge=True,
-        )
+def test_isoindex_sidecar_load_gauges_cpu(tmp_path):
+    synthetic_gauges = {layer: b12x_isoindex.build_identity_gauge("cpu") for layer in G.qsa_layers}
+    st_path = tmp_path / "synthetic.safetensors"
+    b12x_isoindex.save_gauges(synthetic_gauges, st_path)
 
-    ident = IsoIndexSidecar.load(
+    loaded = IsoIndexSidecar.load(
         lsb_bits=2,
         z_param=1.1,
         device="cpu",
         qsa_layers=G.qsa_layers,
-        identity_gauge=True,
+        gauges_path=st_path,
     )
-    assert ident.sha256 == "identity"
-    assert tuple(ident.layers.keys()) == G.qsa_layers
-    assert ident.tables.lsb_bits == 2
-    assert ident.allocated_bytes > 0
-    assert ident.layers[3].as_b12x_gauge().GQ_nope.shape == (64, 64)
-    assert ident.tables.as_b12x_tables().lut.shape == (16,)
+    assert loaded.sha256 == b12x_isoindex.gauge_file_sha256(st_path)
+    assert tuple(loaded.layers.keys()) == G.qsa_layers
+    assert loaded.tables.lsb_bits == 2
+    assert loaded.allocated_bytes > 0
+    assert loaded.layers[3].as_b12x_gauge().GQ_nope.shape == (64, 64)
+    assert loaded.tables.as_b12x_tables().lut.shape == (16,)
 
     if REAL_GAUGE_PATH.is_file():
         real = IsoIndexSidecar.load(
@@ -559,7 +586,7 @@ def test_isoindex_preparation_config_and_identity():
         RECIPE.parameters,
         speculation=None,
         vision=VisionParameters(image_concurrency=0, separable_encoder=True),
-        isoindex=IsoIndexParameters(mode="2+4b", identity_gauge=True, z_param=1.0),
+        isoindex=IsoIndexParameters(enabled=True, precision="int6", z_param=1.0),
     )
     cfg = PreparationConfig(
         parameters=lmo_params,
@@ -568,6 +595,7 @@ def test_isoindex_preparation_config_and_identity():
         snapshot_budget_bytes=256 << 20,
     )
     assert cfg.isoindex_enabled
+    assert cfg.isoindex_calibration_dataset is None
     assert cfg.page_tokens == ISOINDEX_PAGE_TOKENS == 128
     assert cfg.isoindex_position_axes == 1
     assert cfg.preparation_pages == cfg.prefill_chunk_size // 128 + 2 * cfg.request_capacity
@@ -585,42 +613,31 @@ def test_isoindex_preparation_config_and_identity():
     cfg_2b = replace(
         cfg,
         parameters=replace(
-            lmo_params, isoindex=IsoIndexParameters(mode="2+2b", identity_gauge=True, z_param=1.0)
+            lmo_params, isoindex=IsoIndexParameters(enabled=True, precision="int4", z_param=1.0)
         ),
     )
     assert base_id != _identity(manifest, config=cfg_2b, isoindex_sha256="aaa")
     cfg_z = replace(
         cfg,
         parameters=replace(
-            lmo_params, isoindex=IsoIndexParameters(mode="2+4b", identity_gauge=True, z_param=1.25)
+            lmo_params, isoindex=IsoIndexParameters(enabled=True, precision="int6", z_param=1.25)
         ),
     )
     assert base_id != _identity(manifest, config=cfg_z, isoindex_sha256="aaa")
 
-    # Default export-time calibration PreparationConfig (gauges=None, identity_gauge=False) is valid.
-    auto_cfg = PreparationConfig(
+    custom_cfg = PreparationConfig(
         parameters=replace(
             lmo_params,
-            isoindex=IsoIndexParameters(mode="2+4b", gauges=None, identity_gauge=False, z_param=1.0),
+            isoindex=IsoIndexParameters(
+                enabled=True, precision="int6", calibration_dataset="/tmp/custom.jsonl", z_param=1.0
+            ),
         ),
         geometry=G,
         context=8192,
         snapshot_budget_bytes=256 << 20,
     )
-    assert auto_cfg.isoindex_enabled
-    assert auto_cfg.isoindex_gauges is None
-    assert not auto_cfg.isoindex_identity_gauge
-
-    with pytest.raises(ValueError, match="not both"):
-        PreparationConfig(
-            parameters=replace(
-                lmo_params,
-                isoindex=IsoIndexParameters(mode="2+4b", gauges="x.safetensors", identity_gauge=True),
-            ),
-            geometry=G,
-            context=8192,
-            snapshot_budget_bytes=256 << 20,
-        )
+    assert custom_cfg.isoindex_enabled
+    assert custom_cfg.isoindex_calibration_dataset == "/tmp/custom.jsonl"
 
     with pytest.raises(ValueError, match="128-aligned"):
         PreparationConfig(
@@ -851,6 +868,52 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
     assert from_cache2
     assert path2 == path1
     assert calls["count"] == 1
+
+    # Custom --isoindex-calibration-dataset without standard domain labels falls back to natural pooling
+    # and writes to a distinct cache key.
+    custom_corpus = tmp_path / "custom_no_domain.jsonl"
+    custom_corpus.write_text('{"text": "custom calibration document without domain tag"}\n', encoding="utf-8")
+    custom_dom_docs = {
+        li: {"default": [per_layer_dom_docs[li]["prose"][0]]} for li in G.qsa_layers
+    }
+    custom_gauges, _ = fit_multidomain_gauges_from_doc_moments(
+        custom_dom_docs, qsa_layers=G.qsa_layers, device="cpu"
+    )
+    assert tuple(custom_gauges.keys()) == G.qsa_layers
+
+    monkeypatch.setattr(
+        cal_mod,
+        "_run_export_time_calibration",
+        lambda **_kw: (
+            calls.__setitem__("count", calls["count"] + 1) or custom_dom_docs,
+            {"default": 64},
+            {"default": 1},
+        ),
+    )
+    path3, from_cache3 = ensure_calibrated_gauges(
+        manifest=manifest,
+        config=cfg,
+        weights=None,
+        table=None,
+        rotary=None,
+        device="cpu",
+        shard=shard,
+        collectives={},
+        collective=None,
+        prefill_collective=None,
+        coordinator=None,
+        group=None,
+        core_storage=None,
+        tiered_enabled=False,
+        corpus_path=custom_corpus,
+    )
+    assert not from_cache3
+    assert path3 != path1
+    assert calls["count"] == 2
+    with safetensors.safe_open(str(path3), framework="pt", device="cpu") as fh:
+        meta3 = fh.metadata() or {}
+        assert meta3["calibration_source"] == custom_corpus.name
+        assert meta3["corpus_sha256"] == calibration_corpus_sha256(custom_corpus)
 
 
 def test_staged_qsa_flatten_rebuild_and_split_prefill_metadata_cpu():

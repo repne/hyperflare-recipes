@@ -206,14 +206,9 @@ class PreparationConfig(BasePreparationConfig):
         return self.isoindex_mode is not None
 
     @property
-    def isoindex_gauges(self) -> str | None:
+    def isoindex_calibration_dataset(self) -> str | None:
         iso = getattr(self.parameters, "isoindex", None)
-        return None if iso is None else iso.gauges
-
-    @property
-    def isoindex_identity_gauge(self) -> bool:
-        iso = getattr(self.parameters, "isoindex", None)
-        return False if iso is None else bool(iso.identity_gauge)
+        return None if iso is None else iso.calibration_dataset
 
     @property
     def isoindex_z(self) -> float:
@@ -323,10 +318,6 @@ class PreparationConfig(BasePreparationConfig):
         if self.isoindex_enabled:
             if self.geometry is not QWEN4_35B_GEOMETRY:
                 raise ValueError("--isoindex is implemented for Qwen4-35B-A3B")
-            if self.isoindex_gauges is not None and self.isoindex_identity_gauge:
-                raise ValueError(
-                    "choose either --isoindex-gauges PATH or --isoindex-identity-gauge, not both"
-                )
         if self.device < 0 or not page_tokens <= self.context <= max_context or self.context % page_tokens:
             raise ValueError(
                 f"device must be nonnegative and context must be {page_tokens}-aligned in [{page_tokens},{max_context}]"
@@ -911,15 +902,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             steering_sidecar=config.steering_sidecar,
             online_mxfp8=target_online_mxfp8,
             target_head_quantization=config.target_head_quantization,
-            language_model_only=config.image_concurrency == 0,
-            isoindex_mode=(
-                config.isoindex_mode
-                if (config.isoindex_gauges is not None or config.isoindex_identity_gauge)
-                else None
-            ),
-            isoindex_gauges=config.isoindex_gauges,
-            isoindex_identity_gauge=config.isoindex_identity_gauge,
-            isoindex_z=config.isoindex_z)
+            language_model_only=config.image_concurrency == 0)
         if config.target_head_quantization is not None and (
             not isinstance(weights.target_lm_head, torch.Tensor)
             or weights.target_lm_head.dtype != torch.bfloat16
@@ -1000,11 +983,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     has_steering = getattr(weights, "steering", None) is not None
     steering_hex = weights.steering.sha256.hex() if has_steering else None
-    isoindex_sidecar = getattr(weights, "isoindex", None)
-    isoindex_sha256 = None if isoindex_sidecar is None else isoindex_sidecar.sha256
-    isoindex_gauges_path = (
-        None if config.isoindex_gauges is None else Path(config.isoindex_gauges).expanduser()
-    )
+    isoindex_sidecar = None
+    isoindex_sha256 = None
+    isoindex_gauges_path = None
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -1092,7 +1073,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
     rotary = None
-    if config.isoindex_enabled and isoindex_sidecar is None:
+    if config.isoindex_enabled:
+        capability = torch.cuda.get_device_capability(device)
+        if capability not in ((12, 0), (12, 1)):
+            raise ValueError("--isoindex requires SM120/SM121 GPUs")
         from .isoindex import IsoIndexSidecar
         from .isoindex_calibration import ensure_calibrated_gauges
 
@@ -1116,6 +1100,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 core_storage=core_storage,
                 tiered_enabled=tiered.enabled,
                 progress=progress,
+                corpus_path=config.isoindex_calibration_dataset,
             )
             report(
                 f"IsoIndex gauges ({'cached' if from_cache else 'calibrated'}): {calibrated_path}"

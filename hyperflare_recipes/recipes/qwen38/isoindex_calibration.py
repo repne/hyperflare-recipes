@@ -6,9 +6,9 @@
 
 Runs pure-Python corpus/cache resolution without importing ``torch`` so CLI planning and
 recipe discovery stay lightweight. At preparation/export time, when ``--isoindex`` is
-enabled without ``--isoindex-gauges`` or ``--isoindex-identity-gauge``, runs native QSA
-over the bundled permissive calibration mix on the already-loaded target weights, blends
-per-domain float64 sufficient statistics with decoupled NoPE/RoPE weights, fits the
+enabled, runs native QSA over the bundled permissive calibration mix (or a custom dataset
+passed via ``--isoindex-calibration-dataset PATH``) on the already-loaded target weights,
+blends per-domain float64 sufficient statistics with decoupled NoPE/RoPE weights, fits the
 per-layer Mean-Centered Block Bures-Wasserstein dual gauges, and saves a validated
 ``isoindex_gauge_v1`` ``.safetensors`` artifact.
 """
@@ -409,18 +409,22 @@ def fit_multidomain_gauges_from_doc_moments(
         }
         if not dom_merged:
             raise ValueError(f"no calibration document moments collected for QSA layer {li}")
+        has_weighted_domain = any(
+            float(domain_weights.get(dom, 0.0)) > 0.0 for dom in dom_merged
+        )
+        nope_w = domain_weights if has_weighted_domain else None
         if rope_mode == "pool":
             rope_w = None
         elif rope_mode == "prose":
             rope_w = {"prose": 1.0} if "prose" in dom_merged else None
         elif rope_mode == "match_nope":
-            rope_w = domain_weights
+            rope_w = nope_w
         else:
             raise ValueError(f"unknown IsoIndex calibration rope_mode: {rope_mode!r}")
 
         blended = blend_domain_moments(
             dom_merged,
-            nope_weights=domain_weights,
+            nope_weights=nope_w,
             rope_weights=rope_w,
         )
         final_moments[li] = blended
@@ -911,8 +915,8 @@ def ensure_calibrated_gauges(
     if tiered_enabled:
         raise RuntimeError(
             "export-time IsoIndex calibration cannot run eagerly with --tiered-moe-offload "
-            "when no cached gauge file exists; pass --isoindex-gauges PATH or calibrate once "
-            "without --tiered-moe-offload to populate the gauge cache"
+            "when no cached gauge file exists; calibrate once without --tiered-moe-offload "
+            "to populate the gauge cache"
         )
 
     docs = load_calibration_mix(resolved_corpus)
