@@ -1578,3 +1578,119 @@ def test_isoindex_calibration_transient_context_real_core_storage_cuda(tmp_path)
             del sidecar, baseline_tensor, fake_weights, mixer0, mixer1, ple_mod
     finally:
         storage.close()
+
+
+@CUDA
+@torch.no_grad()
+def test_qsa_calibration_observer_requires_non_cache_only_attention_cuda():
+    """PreparedAttention invokes _calibration_observer only when cache_only=False, producing finite gauge moments."""
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    b12x_isoindex = pytest.importorskip("b12x.attention.isoindex")
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if not b12x_isoindex.is_supported(device):
+        pytest.skip("IsoIndex requires SM120/SM121")
+
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention, QSAMetadata, QSAState
+    from hyperflare_recipes.recipes.qwen38.isoindex_calibration import (
+        apply_index_query_norm_rope,
+        select_strided_query_indices,
+    )
+    from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
+
+    tokens, batch, context, pages = 64, 1, 256, 4
+    module, bf16_weights, source, scratch, _, _, rotary = _make_synthetic_qsa_attention_inputs(
+        device,
+        tokens=tokens,
+        batch=batch,
+        context=context,
+        pages=pages,
+        slots=batch + 2,
+        lsb_bits=4,
+        position_axes=3,
+        q_heads=16,
+        kv_heads=2,
+        hidden_size=256,
+    )
+    cal_state = QSAState.allocate(
+        pages=pages, slots=batch + 2, device=device, page_size=64, draft_tokens=0, kv_heads=2
+    )
+
+    for cache_only in (True, False):
+        metadata = QSAMetadata.allocate(
+            tokens=tokens, batch=batch, context=context, device=device, page_size=64, isoindex=False
+        )
+        arena = ScratchArena(device, overlap=False)
+        session = preparation_session(
+            device=device,
+            checkpoint=f"test-qwen4-cal-obs-{int(cache_only)}",
+            compile_workers=1,
+            autotune_effort="off",
+        )
+        session.__enter__()
+        try:
+            attn = PreparedAttention(
+                module,
+                bf16_weights,
+                source,
+                scratch,
+                cal_state,
+                metadata,
+                rotary,
+                session=session,
+                name=f"cal_layer39_co{int(cache_only)}",
+                workspace=arena,
+                projection_workspace=arena,
+                max_cache_pages=pages,
+                cache_only=cache_only,
+            )
+            attn.functional(session=session)
+            session.register_scratch(arena)
+            session.tune(show_progress=False)
+
+            captured: list[torch.Tensor] = []
+
+            def _observer(index_query: torch.Tensor, _meta) -> None:
+                rel = select_strided_query_indices(0, tokens, q_min_pos=0, q_stride=4)
+                idx = torch.tensor(rel, dtype=torch.long, device=index_query.device)
+                captured.append(
+                    apply_index_query_norm_rope(
+                        index_query.index_select(0, idx),
+                        idx,
+                        module.indexer.q_layernorm.weight.detach(),
+                        rotary.cos,
+                        rotary.sin,
+                        rms_norm_eps=float(module.config.rms_norm_eps),
+                    )
+                )
+
+            attn._calibration_observer = _observer
+            metadata.main_block_table.fill_(-1)
+            metadata.compressed_block_table.fill_(-1)
+            metadata.main_block_table[0, :pages].copy_(torch.arange(pages, dtype=torch.int32, device=device))
+            metadata.compressed_block_table[0, :pages].copy_(torch.arange(pages, dtype=torch.int32, device=device))
+            metadata.raw_state_slot_ids[0] = 0
+            pos = torch.arange(tokens, dtype=torch.int64, device=device)
+            metadata.request_ids.zero_()
+            metadata.query_positions.copy_(pos)
+            metadata.rope_positions.copy_(pos[:, None].expand(tokens, 3))
+            metadata.slot_mapping.copy_(pos)
+            metadata.sequence_lengths[0] = tokens
+            metadata.query_start_loc.copy_(torch.tensor([0, tokens], dtype=torch.int32, device=device))
+            metadata.num_accepted_tokens[0] = 1
+            metadata.is_prefilling[0] = True
+
+            attn(source, metadata)
+            torch.cuda.synchronize(device)
+            if cache_only:
+                assert captured == []
+            else:
+                assert len(captured) == 1
+                q_cal = captured[0]
+                k_comp = cal_state.compressed_k_cache[:1].reshape(-1, 128)[: tokens // 4]
+                moments = b12x_isoindex.compute_gauge_moments(q_cal, k_comp)
+                assert moments.n_q > 0 and moments.n_k > 0
+                assert torch.isfinite(moments.mu_k_nope).all()
+        finally:
+            session.close()

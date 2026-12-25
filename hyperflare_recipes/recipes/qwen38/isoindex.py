@@ -519,11 +519,11 @@ class IsoIndexParameters(ParameterGroup):
             ) from exc
         cal_max = effective_calibration_max_doc_tokens(_effective_context_tokens(context))
         suffix = "" if cal_max == DEFAULT_MAX_DOC_TOKENS else f":max{cal_max}"
-        digest = f"calibrated:v{CALIBRATION_VERSION}:{corpus_sha}{suffix}"
+        calibration_spec = f"calibrated:v{CALIBRATION_VERSION}:{corpus_sha}{suffix}"
         return [
             ("qwen4.isoindex_mode", ParameterScope.TARGET_WEIGHT, self.mode),
             ("qwen4.isoindex_z", ParameterScope.DEPLOYMENT, float(self.z_param)),
-            ("qwen4.isoindex_gauges_sha256", ParameterScope.TARGET_WEIGHT, digest),
+            ("qwen4.isoindex_calibration_spec", ParameterScope.TARGET_WEIGHT, calibration_spec),
         ]
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:

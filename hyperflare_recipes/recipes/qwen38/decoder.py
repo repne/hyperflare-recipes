@@ -643,7 +643,8 @@ class PreparedDecoder:
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
                  lookahead_inputs=None, vocabulary_parallel: bool = False,
-                 tether_ple_inactive=None, grammar_delivery=None):
+                 tether_ple_inactive=None, grammar_delivery=None,
+                 allow_last_layer_cache_only: bool = True):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -960,7 +961,8 @@ class PreparedDecoder:
         # its KV and selector-cache writes persist; sparse attention, o_proj, MLP, and final-layer
         # collectives are skipped.
         self.last_layer_cache_only = (
-            not self.sample
+            bool(allow_last_layer_cache_only)
+            and not self.sample
             and not getattr(state, "maintain_draft_state", False)
             and residual_output is None
             and layer_outputs is None

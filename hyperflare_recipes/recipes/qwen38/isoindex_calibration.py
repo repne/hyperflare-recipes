@@ -160,6 +160,7 @@ def calibration_cache_key(
     headers_sha256: str,
     config_sha256: str,
     corpus_sha256: str,
+    tokenizer_sha256: str = "",
     domain_weights: Mapping[str, float] = DEFAULT_DOMAIN_WEIGHTS,
     rope_mode: str = DEFAULT_ROPE_MODE,
     q_min_pos: int = DEFAULT_Q_MIN_POS,
@@ -174,6 +175,7 @@ def calibration_cache_key(
         "calibration_version": CALIBRATION_VERSION,
         "headers_sha256": str(headers_sha256),
         "config_sha256": str(config_sha256),
+        "tokenizer_sha256": str(tokenizer_sha256),
         "corpus_sha256": str(corpus_sha256),
         "domain_weights": {str(k): float(v) for k, v in sorted(domain_weights.items())},
         "rope_mode": str(rope_mode),
@@ -524,14 +526,31 @@ def _tokenize_calibration_docs(
     return tokenized
 
 
-def _broadcast_bytes_from_rank0(payload: bytes | None, *, rank: int, group) -> bytes | None:
+def _broadcast_object_from_rank0(payload: object, *, rank: int, group) -> object:
     if group is None:
         return payload
     import torch.distributed as dist
 
-    box: list[bytes | None] = [payload if rank == 0 else None]
+    box: list[object] = [payload if rank == 0 else None]
     dist.broadcast_object_list(box, src=0, group=group)
     return box[0]
+
+
+def _run_on_rank0_and_broadcast(fn, *, rank: int, group):
+    """Run ``fn()`` on rank 0 and broadcast ``(True, value)`` or propagate its error to all ranks."""
+    if group is None:
+        return fn() if rank == 0 else None
+    if rank == 0:
+        try:
+            envelope: tuple[bool, object] = (True, fn())
+        except Exception as exc:
+            envelope = (False, f"{type(exc).__name__}: {exc}")
+    else:
+        envelope = (True, None)
+    ok, payload = _broadcast_object_from_rank0(envelope, rank=rank, group=group)
+    if not ok:
+        raise RuntimeError(f"IsoIndex calibration failed on rank 0: {payload}")
+    return payload
 
 
 def _try_load_cached_gauge_bytes(path: Path, *, expected_layers: Iterable[int]) -> bytes | None:
@@ -541,9 +560,9 @@ def _try_load_cached_gauge_bytes(path: Path, *, expected_layers: Iterable[int]) 
 
     try:
         b12x_isoindex_module().load_gauges(path, expected_layers=expected_layers, device="cpu")
+        return path.read_bytes()
     except Exception:
         return None
-    return path.read_bytes()
 
 
 def _reset_ple_table(table, device) -> None:
@@ -679,6 +698,7 @@ def _run_export_time_calibration(
     cal_max_doc_tokens: int,
     q_min_pos: int,
     q_stride: int,
+    group=None,
     progress=None,
 ) -> tuple[dict[int, dict[str, list[IsoIndexMoments]]], dict[str, int], dict[str, int]]:
     import torch
@@ -849,8 +869,14 @@ def _run_export_time_calibration(
                     name=f"isoindex_cal_prefill{cal_chunk}",
                     max_cache_pages=cal_pages,
                     sample=False,
+                    allow_last_layer_cache_only=False,
                     **decoder_collectives,
                 )
+                for li in g.qsa_layers:
+                    if cal_decoder.layers[li][1].cache_only:
+                        raise RuntimeError(
+                            f"IsoIndex calibration layer {li} must not use cache_only attention"
+                        )
                 cal_decoder.functional(session=cal_session)
                 cal_decoder.release_outputs()
                 cal_session.register_scratch(cal_workspaces)
@@ -961,7 +987,7 @@ def _run_export_time_calibration(
                             f"error_code={err}, consumed={consumed} != {doc_len}"
                         )
 
-                    if shard.rank == 0:
+                    def _collect_doc_moments() -> None:
                         n_groups = doc_len // GROUP_SIZE
                         n_pages_used = (n_groups + comp_page_groups - 1) // comp_page_groups
                         for li in g.qsa_layers:
@@ -975,6 +1001,10 @@ def _run_export_time_calibration(
                             per_layer_dom_docs[li][dom].append(m_doc)
                             captured_q[li].clear()
                             del q_cal, k_comp, m_doc
+
+                    _run_on_rank0_and_broadcast(
+                        _collect_doc_moments, rank=shard.rank, group=group
+                    )
 
                     dom_tok_counts[dom] += doc_len
                     dom_doc_counts[dom] += 1
@@ -1030,9 +1060,20 @@ def ensure_calibrated_gauges(
     cal_max_doc_tokens = effective_calibration_max_doc_tokens(
         int(config.context), max_doc_tokens=max_doc_tokens
     )
+    tokenizer_sha256 = manifest.metadata_sha256.get("tokenizer.json")
+    if tokenizer_sha256 is None:
+        from .checkpoint import frontend_asset_path
+
+        tok_path = frontend_asset_path(manifest.snapshot, "tokenizer.json")
+        if tok_path.is_file():
+            with tok_path.open("rb") as handle:
+                tokenizer_sha256 = file_digest(handle, "sha256").hexdigest()
+        else:
+            tokenizer_sha256 = ""
     cache_key = calibration_cache_key(
         headers_sha256=manifest.headers_sha256,
         config_sha256=manifest.metadata_sha256["config.json"],
+        tokenizer_sha256=tokenizer_sha256,
         corpus_sha256=corpus_sha,
         domain_weights=domain_weights,
         rope_mode=rope_mode,
@@ -1048,12 +1089,11 @@ def ensure_calibrated_gauges(
         cache_key=cache_key,
     )
 
-    cached_bytes = (
-        _try_load_cached_gauge_bytes(cache_path, expected_layers=g.qsa_layers)
-        if shard.rank == 0
-        else None
+    cached_bytes = _run_on_rank0_and_broadcast(
+        lambda: _try_load_cached_gauge_bytes(cache_path, expected_layers=g.qsa_layers),
+        rank=shard.rank,
+        group=group,
     )
-    cached_bytes = _broadcast_bytes_from_rank0(cached_bytes, rank=shard.rank, group=group)
     if cached_bytes is not None:
         if shard.rank != 0:
             _ensure_local_gauge_file(cache_path, cached_bytes)
@@ -1086,11 +1126,11 @@ def ensure_calibrated_gauges(
         cal_max_doc_tokens=cal_max_doc_tokens,
         q_min_pos=q_min_pos,
         q_stride=q_stride,
+        group=group,
         progress=progress,
     )
 
-    saved_bytes: bytes | None = None
-    if shard.rank == 0:
+    def _fit_and_save() -> bytes:
         save_gauges = b12x_isoindex_module().save_gauges
         gauges, _ = fit_multidomain_gauges_from_doc_moments(
             per_layer_dom_docs,
@@ -1107,6 +1147,7 @@ def ensure_calibrated_gauges(
             "corpus_sha256": corpus_sha,
             "checkpoint_headers_sha256": manifest.headers_sha256,
             "checkpoint_config_sha256": manifest.metadata_sha256["config.json"],
+            "checkpoint_tokenizer_sha256": tokenizer_sha256,
             "model_tag": g.name,
             "rope_mode": rope_mode,
             "domain_weights": json.dumps(dict(domain_weights), sort_keys=True),
@@ -1118,12 +1159,12 @@ def ensure_calibrated_gauges(
             "reg_frac": str(reg_frac),
             "seed": str(seed),
         }
-        saved_bytes = _write_atomic(
+        return _write_atomic(
             cache_path, lambda tmp_path: save_gauges(gauges, tmp_path, metadata=metadata)
         )
 
-    saved_bytes = _broadcast_bytes_from_rank0(saved_bytes, rank=shard.rank, group=group)
-    assert saved_bytes is not None
+    saved_bytes = _run_on_rank0_and_broadcast(_fit_and_save, rank=shard.rank, group=group)
+    assert isinstance(saved_bytes, bytes)
     if shard.rank != 0:
         _ensure_local_gauge_file(cache_path, saved_bytes)
     return cache_path, False

@@ -187,7 +187,8 @@ per-document cap and 4-token group flooring applied during calibration) unless
 `--isoindex-calibration-dataset PATH` supplies a custom `.jsonl` or `.jsonl.gz`
 corpus. Calibrated gauges are validated and cached atomically as
 `isoindex_gauge_v1` `.safetensors` files under `<kernel_cache>/isoindex/`,
-keyed by checkpoint headers, config digest, and calibration corpus SHA-256.
+keyed by checkpoint headers, config digest, tokenizer digest, and calibration
+corpus SHA-256.
 Custom datasets where every document carries one of the standard domain tags
 (`prose`, `code`, `chat_tools`, `math`, `multilingual`) use the default
 per-domain NoPE blend weights; datasets with untagged or custom-tagged
