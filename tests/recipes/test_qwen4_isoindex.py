@@ -1104,7 +1104,24 @@ def test_qsa_benchmark_inputs_native_and_isoindex_cpu(is_isoindex):
         assert torch.equal(fixture.binding["compressed_k_cache"], before_comp)
 
 
-def test_isoindex_sharded_qsa_rejects_group_mode_cpu():
+def test_isoindex_sharded_qsa_workspace_and_decode_eligibility_cpu():
+    assert qsa_sharded.sharded_decode_max_rows(context=1048576, max_rows=256, world_size=2, page_size=128) == 128
+    assert qsa_sharded.sharded_decode_max_rows(context=1048576, max_rows=64, world_size=4, page_size=128) == 64
+    assert qsa_sharded.sharded_decode_max_rows(context=128, max_rows=32, world_size=2, page_size=128) == 0
+    assert qsa_sharded.sharded_decode_max_rows(context=256, max_rows=32, world_size=4, page_size=128) == 0
+
+    assert qsa_sharded.isoindex_prefill_score_workspace_bytes(64, 1048576) is None
+    assert qsa_sharded.isoindex_prefill_score_workspace_bytes(128, 1048576) is None
+    assert qsa_sharded.isoindex_prefill_score_workspace_bytes(512, 8192) is None
+    assert (
+        qsa_sharded.isoindex_prefill_score_workspace_bytes(1024, 1048576)
+        == qsa_sharded.SM120_PREFILL_SCORE_WORKSPACE_BYTES
+    )
+    assert (
+        qsa_sharded.isoindex_prefill_score_workspace_bytes(4096, 1048576)
+        == qsa_sharded.SM120_PREFILL_SCORE_WORKSPACE_BYTES
+    )
+
     attention = SimpleNamespace(
         tokens=64,
         q_heads=12,
@@ -1122,16 +1139,16 @@ def test_isoindex_sharded_qsa_rejects_group_mode_cpu():
         metadata=SimpleNamespace(main_block_table=torch.full((1, 4), -1, dtype=torch.int32)),
         dynamic=lambda: {},
     )
-    with pytest.raises(ValueError, match="mode='row'"):
+    with pytest.raises(ValueError, match="unsupported QSA shard mode"):
         qsa_sharded.PreparedShardedQSA(
             attention,
-            mode="group",
+            mode="invalid",
             rank=0,
             world_size=2,
             gather_runtime=SimpleNamespace(),
             coordinator=None,
             session=None,
-            name="iso_group",
+            name="iso_invalid",
             workspace=None,
         )
 
@@ -1213,7 +1230,7 @@ def test_isoindex_preparation_config_and_identity():
         )
 
 
-def test_isoindex_collective_runtimes_disable_decode_gather_and_keep_prefill_gather(monkeypatch):
+def test_isoindex_collective_runtimes_enable_decode_and_prefill_gather(monkeypatch):
     _require_b12x_isoindex()
     bootstrap_mod = _require_module("hyperflare_recipes.recipes.qwen38.bootstrap")
     PreparationConfig = bootstrap_mod.PreparationConfig
@@ -1230,6 +1247,13 @@ def test_isoindex_collective_runtimes_disable_decode_gather_and_keep_prefill_gat
         parameters=lmo_params,
         geometry=G,
         context=8192,
+        devices=(0, 1),
+        snapshot_budget_bytes=256 << 20,
+    )
+    cfg_pcie_unaligned = PreparationConfig(
+        parameters=lmo_params,
+        geometry=G,
+        context=4096 + 128,
         devices=(0, 1),
         snapshot_budget_bytes=256 << 20,
     )
@@ -1257,15 +1281,23 @@ def test_isoindex_collective_runtimes_disable_decode_gather_and_keep_prefill_gat
     rt_pcie = bootstrap_mod._collective_runtimes(
         cfg_pcie, None, None, coordinator=SimpleNamespace(spans_hosts=False), core_storage=None, geometry=G
     )
-    assert rt_pcie.qsa_decode_gather is None
+    assert rt_pcie.qsa_decode_gather is not None
+    assert rt_pcie.qsa_decode_gather.max_rows == 4
+    assert rt_pcie.qsa_decode_gather.columns == 4096
     assert rt_pcie.qsa_prefill_gather is not None
+
+    rt_pcie_unaligned = bootstrap_mod._collective_runtimes(
+        cfg_pcie_unaligned, None, None, coordinator=SimpleNamespace(spans_hosts=False), core_storage=None, geometry=G
+    )
+    assert rt_pcie_unaligned.qsa_decode_gather is None
+    assert rt_pcie_unaligned.qsa_prefill_gather is not None
 
     fake_roce = SimpleNamespace(kind="roce")
     monkeypatch.setattr(bootstrap_mod, "create_roce_runtime", lambda *a, **kw: fake_roce)
     rt_roce = bootstrap_mod._collective_runtimes(
         cfg_roce, None, None, coordinator=SimpleNamespace(spans_hosts=True), core_storage=None, geometry=G
     )
-    assert rt_roce.qsa_decode_gather is None
+    assert rt_roce.qsa_decode_gather is fake_roce
     assert rt_roce.qsa_prefill_gather is fake_roce
 
 

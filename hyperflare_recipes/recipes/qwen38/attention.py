@@ -46,6 +46,7 @@ from .qsa_sharded import (
     DEFAULT_SCORE_WORKSPACE_BYTES,
     GROUP_BUDGET,
     PreparedShardedQSA,
+    isoindex_prefill_score_workspace_bytes,
 )
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 
@@ -484,14 +485,15 @@ class PreparedAttention:
             and qsa_shard_mode is not None
             and shard is not None
             and shard.world_size > 1
-            and (not self.isoindex_enabled or qsa_shard_mode == "row")
         )
         # When selection runs through PreparedShardedQSA or cache_only, self.plan skips
-        # unsharded selection and keeps the default 128 MiB score workspace.
-        score_workspace = (
-            None if use_sharded or cache_only or self.isoindex_enabled
-            else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
-        )
+        # unsharded selection and keeps the default score workspace.
+        if use_sharded or cache_only:
+            score_workspace = None
+        elif self.isoindex_enabled:
+            score_workspace = isoindex_prefill_score_workspace_bytes(self.tokens, context)
+        else:
+            score_workspace = _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         if single_token_per_request is None:
             single_token_per_request = self.tokens == batch and not cache_only
         elif single_token_per_request and (self.tokens > batch or cache_only):
@@ -527,6 +529,7 @@ class PreparedAttention:
                 lsb_bits=state.lsb_bits,
                 z_param=self.isoindex_z,
                 single_token_per_request=single_token_per_request,
+                score_workspace_bytes=score_workspace,
             )
         else:
             caps = qsa.Caps(

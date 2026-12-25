@@ -527,8 +527,7 @@ class PreparedTetherTarget:
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (
-                getattr(getattr(owner.pool, "layout", None), "isoindex_lsb_bits", None) is None
-                and getattr(owner, "qsa_gather_runtime", None) is not None
+                getattr(owner, "qsa_gather_runtime", None) is not None
                 and self.state.tokens <= 128
                 and owner.context % (self.state.page_size * owner.target_weights.shard.world_size) == 0
             )

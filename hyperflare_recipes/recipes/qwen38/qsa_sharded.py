@@ -112,9 +112,14 @@ _FULL_DYNAMIC_FIELDS = (
 )
 
 
-def sharded_decode_max_rows(*, context: int, max_rows: int, world_size: int) -> int:
+def sharded_decode_max_rows(
+    *,
+    context: int,
+    max_rows: int,
+    world_size: int,
+    page_size: int = COMPRESSED_PAGE_SIZE * COMPRESS_RATIO,
+) -> int:
     """Return the per-rank row cap for group-split QSA decode gathers, or 0 when ineligible."""
-    page_size = COMPRESSED_PAGE_SIZE * COMPRESS_RATIO
     if world_size in (2, 4) and context % (page_size * world_size) == 0:
         return min(DECODE_MAX_ROWS, max_rows)
     return 0
@@ -162,10 +167,12 @@ def _candidate_keys(score, group):
 def _prepare_group_inputs_kernel(
     FullTable, HalfTable, RequestIds, QueryPositions, SeqLengths, Rank,
     LocalPositions, LocalSeqLengths, GlobalEligible,
+    IsoReq, IsoPos, IsoSeqLengths,
     full_stride, half_stride,
     HALF_WIDTH: tl.constexpr, TILES: tl.constexpr, BATCH: tl.constexpr, ROWS: tl.constexpr,
     BLOCK_T: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_B: tl.constexpr,
     PAGE_GROUPS: tl.constexpr, WORLD: tl.constexpr,
+    EMIT_ISO_SENTINELS: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     rank = tl.load(Rank).to(tl.int64)
@@ -192,13 +199,24 @@ def _prepare_group_inputs_kernel(
         local_pos = tl.where(active, tl.where(l_elig > 0, l_elig * 4 - 1, 0), -1)
         tl.store(LocalPositions + r_offs, local_pos, mask=r_mask)
         tl.store(GlobalEligible + r_offs, g_elig.to(tl.int32), mask=r_mask)
+        if EMIT_ISO_SENTINELS:
+            tl.store(IsoReq + r_offs, tl.where(active, req, BATCH), mask=r_mask)
+            tl.store(IsoPos + r_offs, tl.where(active, local_pos, 0), mask=r_mask)
 
         b_offs = tl.arange(0, BLOCK_B)
         b_mask = b_offs < BATCH
         seq_g = tl.maximum(tl.load(SeqLengths + b_offs, mask=b_mask, other=0).to(tl.int64), 0) // 4
         b_rem = seq_g % round_g
         l_seq_g = (seq_g // round_g) * PAGE_GROUPS + tl.minimum(tl.maximum(b_rem - rank * PAGE_GROUPS, 0), PAGE_GROUPS)
-        tl.store(LocalSeqLengths + b_offs, (l_seq_g * 4).to(tl.int32), mask=b_mask)
+        local_seq_tokens = (l_seq_g * 4).to(tl.int32)
+        tl.store(LocalSeqLengths + b_offs, local_seq_tokens, mask=b_mask)
+        if EMIT_ISO_SENTINELS:
+            tl.store(IsoSeqLengths + b_offs, local_seq_tokens, mask=b_mask)
+            tl.store(
+                IsoSeqLengths + b_offs + BATCH,
+                tl.zeros_like(b_offs, dtype=tl.int32),
+                mask=(b_offs == 0),
+            )
 
 
 @triton.jit
@@ -563,6 +581,19 @@ def sharded_score_workspace_bytes(select_rows: int, context: int, device: torch.
     return None
 
 
+def isoindex_prefill_score_workspace_bytes(select_rows: int, context: int) -> int | None:
+    """Size IsoIndex prefill scratch up to SM120's 520 MiB prefill workspace budget."""
+    if select_rows <= DECODE_MAX_ROWS:
+        return None
+    max_groups = context // COMPRESS_RATIO
+    max_cands = min(max_groups, 32768)
+    needed = select_rows * (max_groups * 4 + max_cands * 12)
+    default_prefill_bytes = 256 << 20
+    if needed <= default_prefill_bytes:
+        return None
+    return min(needed, SM120_PREFILL_SCORE_WORKSPACE_BYTES)
+
+
 class PreparedShardedQSA:
     """TP-sharded QSA selection (row-split for prefill, group-split for decode/verify)."""
 
@@ -600,8 +631,9 @@ class PreparedShardedQSA:
         self.plan = attention.plan
         self.is_isoindex = getattr(attention, "isoindex_enabled", False)
         self.isoindex_lsb_bits = getattr(attention, "isoindex_lsb_bits", None)
-        if self.is_isoindex and mode != "row":
-            raise ValueError("IsoIndex sharded selection supports only mode='row'")
+        self.isoindex_position_axes = (
+            attention.isoindex_position_axes if self.is_isoindex else 3
+        )
         self.cache_mutable_fields = (
             _ISOINDEX_CACHE_MUTABLE_FIELDS if self.is_isoindex else _CACHE_MUTABLE_FIELDS
         )
@@ -609,6 +641,7 @@ class PreparedShardedQSA:
             _ISOINDEX_COMMON_CONSTANT_NAMES if self.is_isoindex else _QSA_COMMON_CONSTANT_NAMES
         )
         self.dynamic_fields = tuple(attention.dynamic()) if self.is_isoindex else _FULL_DYNAMIC_FIELDS
+        self.has_iso_sentinels = self.is_isoindex and ("iso_request_ids" in self.dynamic_fields)
         self.selection_only = attention.sparse is not None
         # RoCE collectives must all be captured on one stream, so group-split QSA
         # runs serially on the main stream when gathering over RoCE.
@@ -672,11 +705,17 @@ class PreparedShardedQSA:
             selected_forward_fp8=False,
         )
         if self.is_isoindex:
+            iso_score_ws = (
+                isoindex_prefill_score_workspace_bytes(self.local_rows, self.select_context)
+                if mode == "row"
+                else None
+            )
             select_caps = b12x_isoindex.Caps(
                 **common_select_caps,
                 lsb_bits=self.isoindex_lsb_bits,
                 z_param=attention.isoindex_z,
                 single_token_per_request=False,
+                score_workspace_bytes=iso_score_ws,
             )
         else:
             score_ws = sharded_score_workspace_bytes(self.local_rows, self.select_context, self.device)
@@ -695,7 +734,11 @@ class PreparedShardedQSA:
             ex_raw_k = attention.index_key
             ex_req = attention.metadata.request_ids
             ex_pos = attention.metadata.query_positions
-            ex_rope = attention.metadata.rope_positions
+            ex_rope = (
+                attention.metadata.rope_positions[:, :pos_axes]
+                if self.is_isoindex and pos_axes == 1
+                else attention.metadata.rope_positions
+            )
             ex_table = torch.full((self.batch, select_table_width), -1, dtype=torch.int32, device=self.device)
             ex_main_table = ex_table
 
@@ -836,10 +879,17 @@ class PreparedShardedQSA:
     def run_select(self, reads, send, workspace):
         n_common = len(self.common_constant_names)
         common = dict(zip(self.common_constant_names, reads[:n_common], strict=True))
+        tail = reads[n_common:]
         (
             main_table, comp_table, out_buf, sel_buf,
             index_query, request_ids, query_positions, rope_positions, sequence_lengths,
-        ) = reads[n_common:]
+        ) = tail[:9]
+        if len(tail) == 12:
+            iso_req, iso_pos, iso_seq = tail[9:12]
+        elif len(tail) == 9:
+            iso_req = iso_pos = iso_seq = None
+        else:
+            raise ValueError(f"unexpected sharded QSA select_reads tail length: {len(tail)}")
         if index_query.ndim != 3 or index_query.shape[0] != self.local_rows:
             raise ValueError(
                 f"sharded QSA selection requires index_query.shape[0] == {self.local_rows}, got {tuple(index_query.shape)}"
@@ -859,6 +909,15 @@ class PreparedShardedQSA:
             isoindex_lsb_bits=self.isoindex_lsb_bits,
         )
         runner = b12x_isoindex_module() if self.is_isoindex else qsa
+        select_extra = {}
+        if self.is_isoindex:
+            select_extra["return_scores"] = self.mode == "group"
+            if iso_req is not None:
+                select_extra.update(
+                    iso_request_ids=iso_req,
+                    iso_query_positions=iso_pos,
+                    iso_sequence_lengths=iso_seq,
+                )
         selection = runner.select_groups(
             binding,
             index_query=index_query,
@@ -866,6 +925,7 @@ class PreparedShardedQSA:
             query_positions=query_positions,
             rope_positions=rope_positions,
             sequence_lengths=sequence_lengths,
+            **select_extra,
         )
         if self.mode == "row":
             send.view(torch.int32).copy_(selection.group_ids)
@@ -946,20 +1006,29 @@ class PreparedShardedQSA:
                     proj_workspaces[1], "none", None, proj_plans[1], "any", **aux_extra,
                 )
             self.run_cache_only(full_cache_reads, cache_writes, aux_workspace[:cache_ws_bytes])
+            if self.is_isoindex:
+                iso_req, iso_pos, iso_seq = aux_buffers[6:9]
+            else:
+                iso_req, iso_pos, iso_seq = local_pos, local_pos, local_seq_len
             _prepare_group_inputs_kernel[(self.batch * tiles + 1,)](
                 comp_table, half_table, request_ids, query_positions, sequence_lengths,
                 self.rank_tensor, local_pos, local_seq_len, global_eligible,
+                iso_req, iso_pos, iso_seq,
                 comp_table.stride(0), half_table.stride(0),
                 HALF_WIDTH=half_width, TILES=tiles, BATCH=self.batch, ROWS=self.tokens,
                 BLOCK_T=block_t, BLOCK_R=triton.next_power_of_2(self.tokens),
                 BLOCK_B=triton.next_power_of_2(self.batch),
-                PAGE_GROUPS=self.page_groups, WORLD=self.world_size, num_warps=4,
+                PAGE_GROUPS=self.page_groups, WORLD=self.world_size,
+                EMIT_ISO_SENTINELS=self.is_isoindex, num_warps=4,
             )
+            select_call_reads = common_constants + [
+                half_table, half_table, out_buf, selected_positions,
+                index_query, request_ids, local_pos, rope_positions, local_seq_len,
+            ]
+            if self.is_isoindex:
+                select_call_reads.extend((iso_req, iso_pos, iso_seq))
             self.run_select(
-                common_constants + [
-                    half_table, half_table, out_buf, selected_positions,
-                    index_query, request_ids, local_pos, rope_positions, local_seq_len,
-                ],
+                select_call_reads,
                 send,
                 aux_workspace[:self.select_workspace_bytes],
             )
@@ -972,7 +1041,7 @@ class PreparedShardedQSA:
                     num_warps=8,
                 )
             else:
-                merged_ids = aux_buffers[6]
+                merged_ids = aux_buffers[-1]
                 _merge_group_candidates_n_kernel[(self.tokens,)](
                     gathered.view(torch.int32), merged_ids, WORLD=self.world_size, TOPK=GROUP_BUDGET,
                     num_warps=16,
@@ -1038,24 +1107,40 @@ class PreparedShardedQSA:
             "compressed_block_table": metadata.compressed_block_table,
             "raw_state_slot_ids": metadata.raw_state_slot_ids,
         }
+        rope_positions = (
+            metadata.rope_positions[:, :1]
+            if self.is_isoindex and self.isoindex_position_axes == 1
+            else metadata.rope_positions
+        )
+        iso_cache_tail = (
+            [
+                metadata.iso_request_ids,
+                metadata.iso_query_positions,
+                metadata.iso_sequence_lengths,
+                metadata.iso_raw_state_slot_ids,
+            ]
+            if self.has_iso_sentinels
+            else []
+        )
         cache_reads = (
             [bindings[name] for name in self.cache_read_names]
             + [
                 dummy_query,
                 metadata.request_ids,
                 metadata.query_positions,
-                metadata.rope_positions,
+                rope_positions,
                 metadata.sequence_lengths,
                 metadata.query_start_loc,
                 metadata.num_accepted_tokens,
                 metadata.is_prefilling,
+                *iso_cache_tail,
             ]
         )
         cache_writes = [bindings[name] for name in self.cache_mutable_fields]
         common_constants = [bindings[name] for name in self.common_constant_names]
         select_reads = common_constants + [
             metadata.compressed_block_table, attended,
-            metadata.request_ids, metadata.query_positions, metadata.rope_positions,
+            metadata.request_ids, metadata.query_positions, rope_positions,
             metadata.sequence_lengths,
         ]
         half_width = self.table_width // self.world_size
@@ -1070,6 +1155,12 @@ class PreparedShardedQSA:
             torch.empty(self.send_shape, dtype=torch.bfloat16, device=device),
             torch.empty((self.local_rows, self.send_shape[1] * self.world_size), dtype=torch.bfloat16, device=device),
         ]
+        if self.is_isoindex:
+            aux_buffers.extend((
+                torch.empty((self.tokens,), dtype=torch.int64, device=device),
+                torch.empty((self.tokens,), dtype=torch.int64, device=device),
+                torch.empty((self.batch + 1,), dtype=torch.int32, device=device),
+            ))
         if self.world_size != 2:
             aux_buffers.append(torch.empty((self.tokens, GROUP_BUDGET), dtype=torch.int32, device=device))
         if proj_flags:
@@ -1090,11 +1181,12 @@ class PreparedShardedQSA:
             source,
             projected_index_live,
             dummy_query,
-            metadata.rope_positions,
+            rope_positions,
             metadata.sequence_lengths,
             metadata.query_start_loc,
             metadata.num_accepted_tokens,
             metadata.is_prefilling,
+            *iso_cache_tail,
             *proj_workspaces,
             *aux_buffers,
         ]
@@ -1146,6 +1238,10 @@ class PreparedShardedQSA:
             bindings["output"], bindings["selected_positions"],
             local_index_q, local_req, local_pos, local_rope, dynamic["sequence_lengths"],
         ]
+        if self.has_iso_sentinels:
+            local_iso_req = dynamic["iso_request_ids"].index_select(0, self.row_indices)
+            local_iso_pos = dynamic["iso_query_positions"].index_select(0, self.row_indices)
+            select_reads.extend((local_iso_req, local_iso_pos, dynamic["iso_sequence_lengths"]))
         _qsa_select_sharded_op(select_reads, send, select_workspace, self.handle)
         del select_workspace
         return common_constants, send
@@ -1218,6 +1314,12 @@ class PreparedShardedQSA:
         local_pos = torch.empty_like(dynamic["query_positions"])
         local_seq_len = torch.empty_like(dynamic["sequence_lengths"])
         global_eligible = torch.empty((self.tokens,), dtype=torch.int32, device=device)
+        if self.is_isoindex:
+            iso_req = torch.empty((self.tokens,), dtype=torch.int64, device=device)
+            iso_pos = torch.empty((self.tokens,), dtype=torch.int64, device=device)
+            iso_seq_len = torch.empty((self.batch + 1,), dtype=torch.int32, device=device)
+        else:
+            iso_req, iso_pos, iso_seq_len = local_pos, local_pos, local_seq_len
         block_t = 256
         tiles = triton.cdiv(half_width, block_t)
         _launch(
@@ -1227,12 +1329,14 @@ class PreparedShardedQSA:
                 bindings["compressed_block_table"], half_table,
                 dynamic["request_ids"], dynamic["query_positions"], dynamic["sequence_lengths"],
                 self.rank_tensor, local_pos, local_seq_len, global_eligible,
+                iso_req, iso_pos, iso_seq_len,
                 bindings["compressed_block_table"].stride(0), half_table.stride(0),
             ),
             HALF_WIDTH=half_width, TILES=tiles, BATCH=self.batch, ROWS=self.tokens,
             BLOCK_T=block_t, BLOCK_R=triton.next_power_of_2(self.tokens),
             BLOCK_B=triton.next_power_of_2(self.batch),
-            PAGE_GROUPS=self.page_groups, WORLD=self.world_size, num_warps=4,
+            PAGE_GROUPS=self.page_groups, WORLD=self.world_size,
+            EMIT_ISO_SENTINELS=self.is_isoindex, num_warps=4,
         )
         local_index_q = dynamic["index_query"]
         local_req = dynamic["request_ids"]
@@ -1247,6 +1351,8 @@ class PreparedShardedQSA:
             main_table, comp_table, bindings["output"], bindings["selected_positions"],
             local_index_q, local_req, local_pos, local_rope, local_seq_len,
         ]
+        if self.is_isoindex:
+            select_reads.extend((iso_req, iso_pos, iso_seq_len))
         _qsa_select_sharded_op(select_reads, send, select_workspace, self.handle)
         del select_workspace
 

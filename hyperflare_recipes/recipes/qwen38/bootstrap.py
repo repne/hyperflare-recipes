@@ -675,14 +675,11 @@ def _collective_runtimes(
                 PreparedDraftDistribution.broadcast_layout(slots_capacity),
                 PreparedDraftBlockBroadcast.broadcast_layout(slots_capacity, max_width - 1),
             )
-    qsa_decode_max_rows = (
-        0
-        if config.isoindex_enabled
-        else sharded_decode_max_rows(
-            context=config.context,
-            max_rows=max(config.request_capacity, sample_rows),
-            world_size=world_size,
-        )
+    qsa_decode_max_rows = sharded_decode_max_rows(
+        context=config.context,
+        max_rows=max(config.request_capacity, sample_rows),
+        world_size=world_size,
+        page_size=config.page_tokens,
     )
     qsa_prefill_max_rows = sharded_prefill_max_rows(
         prefill_chunk_size=config.prefill_chunk_size,

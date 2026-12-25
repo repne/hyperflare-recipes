@@ -244,7 +244,6 @@ class PreparedSpeculativeRound:
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (residual_output is None
-                and getattr(getattr(owner.pool, "layout", None), "isoindex_lsb_bits", None) is None
                 and getattr(owner, "qsa_gather_runtime", None) is not None
                 and tokens <= 128
                 and owner.context % (getattr(owner, "page_size", 64) * owner.weights.shard.world_size) == 0)
