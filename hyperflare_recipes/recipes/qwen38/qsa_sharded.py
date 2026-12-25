@@ -658,31 +658,39 @@ class PreparedShardedQSA:
 
         # Build selection-only plan with identical Caps/Query across all ranks.
         b12x_isoindex = b12x_isoindex_module() if self.is_isoindex else None
+        pos_axes = attention.isoindex_position_axes if self.is_isoindex else 3
+        common_select_caps = dict(
+            device=self.device,
+            max_batch=self.batch,
+            kv_dtype=attention.state.main_k_cache.dtype,
+            max_raw_state_slots=attention.state.raw_k_ring.shape[0],
+            max_q_rows=self.local_rows,
+            max_seq_len=self.select_context,
+            num_main_cache_pages=attention.cache_page_capacity,
+            num_compressed_cache_pages=attention.cache_page_capacity,
+            main_page_size=self.page_size,
+            compressed_page_size=self.page_groups,
+            max_speculative_tokens=attention.plan.query.max_speculative_tokens,
+            position_axes=pos_axes,
+            q_heads=attention.q_heads,
+            kv_heads=attention.kv_heads,
+            mrope_sections=(11, 11, 10) if pos_axes == 3 else None,
+            mrope_interleaved=(pos_axes == 3),
+            rms_norm_eps=attention.module.config.rms_norm_eps,
+            selected_forward_fp8=False,
+        )
         if self.is_isoindex:
-            pos_axes = attention.isoindex_position_axes
             select_caps = b12x_isoindex.Caps(
-                device=self.device,
-                max_batch=self.batch,
-                kv_dtype=attention.state.main_k_cache.dtype,
-                max_raw_state_slots=attention.state.raw_k_ring.shape[0],
-                max_q_rows=self.local_rows,
-                max_seq_len=self.select_context,
-                num_main_cache_pages=attention.cache_page_capacity,
-                num_compressed_cache_pages=attention.cache_page_capacity,
-                main_page_size=self.page_size,
-                compressed_page_size=self.page_groups,
-                max_speculative_tokens=attention.plan.query.max_speculative_tokens,
-                position_axes=pos_axes,
-                q_heads=attention.q_heads,
-                kv_heads=attention.kv_heads,
-                mrope_sections=(11, 11, 10) if pos_axes == 3 else None,
-                mrope_interleaved=(pos_axes == 3),
-                rms_norm_eps=attention.module.config.rms_norm_eps,
+                **common_select_caps,
                 lsb_bits=self.isoindex_lsb_bits,
                 z_param=attention.isoindex_z,
                 single_token_per_request=False,
-                selected_forward_fp8=False,
             )
+        else:
+            score_ws = sharded_score_workspace_bytes(self.local_rows, self.select_context, self.device)
+            select_caps = qsa.Caps(**common_select_caps, score_workspace_bytes=score_ws)
+
+        if mode == "row":
             ex_index_q = torch.zeros((self.local_rows, 4, 128), dtype=torch.bfloat16, device=self.device)
             ex_raw_k = torch.zeros((self.local_rows, 128), dtype=torch.bfloat16, device=self.device)
             ex_req = torch.full((self.local_rows,), -1, dtype=torch.int64, device=self.device)
@@ -691,44 +699,13 @@ class PreparedShardedQSA:
             ex_table = attention.metadata.compressed_block_table
             ex_main_table = attention.metadata.main_block_table
         else:
-            score_ws = sharded_score_workspace_bytes(self.local_rows, self.select_context, self.device)
-            select_caps = qsa.Caps(
-                device=self.device,
-                max_batch=self.batch,
-                kv_dtype=attention.state.main_k_cache.dtype,
-                max_raw_state_slots=attention.state.raw_k_ring.shape[0],
-                max_q_rows=self.local_rows,
-                max_seq_len=self.select_context,
-                num_main_cache_pages=attention.cache_page_capacity,
-                num_compressed_cache_pages=attention.cache_page_capacity,
-                main_page_size=self.page_size,
-                compressed_page_size=self.page_groups,
-                max_speculative_tokens=attention.plan.query.max_speculative_tokens,
-                position_axes=3,
-                q_heads=attention.q_heads,
-                kv_heads=attention.kv_heads,
-                mrope_sections=(11, 11, 10),
-                mrope_interleaved=True,
-                rms_norm_eps=attention.module.config.rms_norm_eps,
-                score_workspace_bytes=score_ws,
-                selected_forward_fp8=False,
-            )
-            if mode == "row":
-                ex_index_q = torch.zeros((self.local_rows, 4, 128), dtype=torch.bfloat16, device=self.device)
-                ex_raw_k = torch.zeros((self.local_rows, 128), dtype=torch.bfloat16, device=self.device)
-                ex_req = torch.full((self.local_rows,), -1, dtype=torch.int64, device=self.device)
-                ex_pos = torch.full((self.local_rows,), -1, dtype=torch.int64, device=self.device)
-                ex_rope = torch.full((self.local_rows, 3), -1, dtype=torch.int64, device=self.device)
-                ex_table = attention.metadata.compressed_block_table
-                ex_main_table = attention.metadata.main_block_table
-            else:
-                ex_index_q = attention.index_query
-                ex_raw_k = attention.index_key
-                ex_req = attention.metadata.request_ids
-                ex_pos = attention.metadata.query_positions
-                ex_rope = attention.metadata.rope_positions
-                ex_table = torch.full((self.batch, select_table_width), -1, dtype=torch.int32, device=self.device)
-                ex_main_table = ex_table
+            ex_index_q = attention.index_query
+            ex_raw_k = attention.index_key
+            ex_req = attention.metadata.request_ids
+            ex_pos = attention.metadata.query_positions
+            ex_rope = attention.metadata.rope_positions
+            ex_table = torch.full((self.batch, select_table_width), -1, dtype=torch.int32, device=self.device)
+            ex_main_table = ex_table
 
         state_fields = tuple(
             field
@@ -951,12 +928,12 @@ class PreparedShardedQSA:
         # Always synchronize the fork after all metadata and temporary allocations exist on main,
         # preventing Inductor from sinking metadata writes or buffer reuses past the fork.
         auxiliary.wait_stream(main)
+        n_common = len(self.common_constant_names)
+        common_constants = list(select_reads[:n_common])
         (
-            main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
             comp_table, out_buf, request_ids, query_positions,
             rope_positions, sequence_lengths,
-        ) = select_reads
+        ) = select_reads[n_common:]
         half_table, local_pos, local_seq_len, global_eligible, send, gathered = aux_buffers[:6]
         half_width = self.table_width // self.world_size
         block_t = 256
@@ -971,10 +948,6 @@ class PreparedShardedQSA:
             + [out_buf, selected_positions, dummy_query, index_query, raw_index_key]
             + list(cache_reads[count + 1:])
         )
-        common_constants = [
-            main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
-        ]
         with torch.cuda.stream(auxiliary):
             if proj_plans:
                 aux_flags = (
@@ -1093,15 +1066,8 @@ class PreparedShardedQSA:
                 metadata.is_prefilling,
             ]
         )
-        cache_writes = [bindings[name] for name in _CACHE_MUTABLE_FIELDS]
-        common_constants = [
-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
-            bindings["rope_cos"], bindings["rope_sin"],
-            bindings["k_descale"], bindings["v_descale"],
-        ]
+        cache_writes = [bindings[name] for name in self.cache_mutable_fields]
+        common_constants = [bindings[name] for name in self.common_constant_names]
         select_reads = common_constants + [
             metadata.compressed_block_table, attended,
             metadata.request_ids, metadata.query_positions, metadata.rope_positions,
@@ -1254,21 +1220,14 @@ class PreparedShardedQSA:
         cache_reads = (
             [bindings[name] for name in self.cache_read_names]
             + [bindings["output"], bindings["selected_positions"]]
-            + [dynamic[name] for name in _FULL_DYNAMIC_FIELDS]
+            + [dynamic[name] for name in self.dynamic_fields]
         )
-        cache_writes = [bindings[name] for name in _CACHE_MUTABLE_FIELDS]
+        cache_writes = [bindings[name] for name in self.cache_mutable_fields]
         _qsa_cache_only_op(source, cache_reads, cache_writes, cache_workspace, self.handle)
         del cache_workspace
 
         # 2) Prepare rank-local selection inputs without rank-dependent Dynamo guards.
-        common_constants = [
-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
-            bindings["rope_cos"], bindings["rope_sin"],
-            bindings["k_descale"], bindings["v_descale"],
-        ]
+        common_constants = [bindings[name] for name in self.common_constant_names]
         half_width = self.table_width // self.world_size
         half_table = torch.empty((self.batch, half_width), dtype=torch.int32, device=device)
         local_pos = torch.empty_like(dynamic["query_positions"])

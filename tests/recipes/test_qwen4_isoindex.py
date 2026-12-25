@@ -300,8 +300,45 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
     with pytest.raises(UsageError, match="divisible by 128"):
         params.validate(replace(ctx, checkpoint=bad_checkpoint))
     bad_chunk_root = replace(params, prefill_chunk=64)
-    with pytest.raises(UsageError, match="divisible by 128"):
+    with pytest.raises(UsageError, match="--prefill-chunk-size divisible by 128"):
         bad_chunk_root.validate(replace(ctx, root=bad_chunk_root))
+
+
+def test_isoindex_validate_rejects_missing_b12x_isoindex_module(monkeypatch):
+    import importlib.util
+
+    params = replace(
+        RECIPE.parameters,
+        isoindex=IsoIndexParameters(enabled=True, precision="int6", z_param=1.0),
+    )
+    ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=RECIPE.checkpoints[0],
+        root=params,
+        defaults=RECIPE.parameters,
+        gpus=(_gpu((12, 0)),),
+        world_size=1,
+    )
+
+    real_find_spec = importlib.util.find_spec
+
+    def _missing_isoindex(name, *args, **kwargs):
+        if name == "b12x.attention.isoindex":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _missing_isoindex)
+    with pytest.raises(UsageError, match="b12x.attention.isoindex"):
+        params.validate(ctx)
+
+    def _missing_parent(name, *args, **kwargs):
+        if name == "b12x.attention.isoindex":
+            raise ModuleNotFoundError("No module named 'b12x'")
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _missing_parent)
+    with pytest.raises(UsageError, match="b12x.attention.isoindex"):
+        params.validate(ctx)
 
 
 def test_isoindex_manifest_parameters_scopes_and_weights_bytes(tmp_path):
@@ -422,6 +459,25 @@ def test_isoindex_manifest_parameters_scopes_and_weights_bytes(tmp_path):
     iso_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, params)
     assert iso_weights > base_weights
 
+    # Contexts below the 16,384-token calibration truncation cap carry distinct TARGET_WEIGHT
+    # gauge digests so --reuse-weights does not mix truncated and full-length calibrated gauges.
+    ctx_8k = replace(ctx, checkpoint=replace(RECIPE.checkpoints[0], context=8192))
+    ctx_4k = replace(ctx, checkpoint=replace(RECIPE.checkpoints[0], context=4096))
+    ctx_16k = replace(ctx, checkpoint=replace(RECIPE.checkpoints[0], context=16384))
+    digest_8k = dict((k, v) for k, _, v in params.isoindex.manifest_parameters(ctx_8k))[
+        "qwen4.isoindex_gauges_sha256"
+    ]
+    digest_4k = dict((k, v) for k, _, v in params.isoindex.manifest_parameters(ctx_4k))[
+        "qwen4.isoindex_gauges_sha256"
+    ]
+    digest_16k = dict((k, v) for k, _, v in params.isoindex.manifest_parameters(ctx_16k))[
+        "qwen4.isoindex_gauges_sha256"
+    ]
+    assert digest_8k == f"{expected_digest}:max8192"
+    assert digest_4k == f"{expected_digest}:max4096"
+    assert digest_16k == expected_digest
+    assert len({digest_4k, digest_8k, digest_16k}) == 3
+
 
 @pytest.mark.parametrize("precision,lsb_bits,expected_idx_page_bytes", [
     ("int6", 4, 3136),
@@ -501,6 +557,24 @@ def test_isoindex_rank_cost_and_page_accounting(precision, lsb_bits, expected_id
     assert adjusted_mtp.page_bytes == isoindex_total_page_bytes(
         world_size=world_size, lsb_bits=lsb_bits, include_classic_mtp_draft=True
     )
+
+    # Classic MTP with --mtp-draft-tokens 0 still retains draft state and draft KV pages.
+    mtp0_params = replace(
+        RECIPE.parameters,
+        speculation=replace(
+            RECIPE.parameters.speculation,
+            method="mtp",
+            draft_tokens=0,
+            mtp_only=False,
+            graph_budget=None,
+        ),
+        vision=vision,
+        isoindex=IsoIndexParameters(enabled=True, precision=precision),
+    )
+    adjusted_mtp0 = mtp0_params.adjust_rank_costs(
+        RECIPE.ranks[world_size], replace(mtp_ctx, root=mtp0_params)
+    )
+    assert adjusted_mtp0 == adjusted_mtp
 
     # DFlash2 (draft KV rings unchanged; target QSA delta matches isoindex_state_row_delta)
     if "dflash2" in RECIPE.speculative_methods and world_size in RECIPE.speculative_methods["dflash2"].ranks:
@@ -610,6 +684,17 @@ def test_isoindex_hybrid_state_layout_and_pool_cpu(lsb_bits, lsb_cols, position_
     assert msb.shape == (2, 32, 32)
     assert msb.untyped_storage().data_ptr() == pool.backing.data_ptr()
     assert msb.data_ptr() - pool.backing.data_ptr() == layout.region("qsa.3.boundary_msb").offset
+
+    # Non-IsoIndex hybrid state must reject position_axes=1 because native QSA stores 3-axis MRoPE.
+    with pytest.raises(ValueError, match="non-IsoIndex hybrid state requires position_axes=3"):
+        HybridStateLayout.build(
+            speculative_tokens=0,
+            world_size=1,
+            geometry=G,
+            page_size=64,
+            position_axes=1,
+            isoindex_lsb_bits=None,
+        )
 
 
 @pytest.mark.parametrize("lsb_bits,expected_idx_bytes", [(4, 3136), (2, 2112)])
@@ -738,14 +823,19 @@ def test_isoindex_export_disposable_ranges_and_contract_encodings_cpu():
     )
     assert sum(length for _, length in ranges) == expected_bytes
 
-    # Checkpoint encodings cover TP1/TP2/TP4 128-token main KV pages and raw byte planes.
+    # Checkpoint encodings classify 512-byte-per-token pages (kv_heads=2) as FP8_PAGE_512 and
+    # 256-byte-per-token TP2/TP4 pages (kv_heads=1) and bit-plane caches as BYTES.
     assert (
         qwen38_contract.checkpoint_encoding("cache.3.main_k_cache", torch.float8_e4m3fn, (128, 2, 256))
         == CodecEncoding.FP8_PAGE_512
     )
     assert (
         qwen38_contract.checkpoint_encoding("cache.3.main_v_cache", torch.float8_e4m3fn, (128, 1, 256))
-        == CodecEncoding.FP8_PAGE_512
+        == CodecEncoding.BYTES
+    )
+    assert (
+        qwen38_contract.checkpoint_encoding("cache.3.main_v_cache", torch.float8_e4m3fn, (64, 1, 256))
+        == CodecEncoding.BYTES
     )
     assert (
         qwen38_contract.checkpoint_encoding("cache.3.isoindex_msb", torch.uint8, (32, 32))
@@ -792,8 +882,6 @@ def test_isoindex_pack_unpack_and_symbol_resolution_cpu(monkeypatch):
     tables = SimpleNamespace(
         lut=torch.zeros(64),
         sub_thresh=torch.zeros(16),
-        dummy_f32=torch.zeros(1),
-        dummy_i64=torch.zeros(1, dtype=torch.int64),
     )
     packed = pack_isoindex_sidecar(gauge, tables)
     assert tuple(packed.keys()) == ISOINDEX_SIDECAR_KEYS
@@ -1692,3 +1780,177 @@ def test_staged_qsa_flatten_rebuild_signatures_and_split_prefill_metadata_cpu():
     assert qsa_b.iso_sequence_lengths.tolist() == [10, 0]
     assert qsa_a.iso_raw_state_slot_ids.tolist() == [1, -1]
     assert qsa_b.iso_raw_state_slot_ids.tolist() == [1, -1]
+
+    # Edge cases: total <= half (inactive second half) and total == 0 (both halves empty).
+    gdn.num_tokens.fill_(3)
+    qsa_iso.sequence_lengths.fill_(7)
+    _, _, qsa_a_short, qsa_b_short = decoder_mod._split_prefill_metadata(gdn, qsa_iso, half=4)
+    assert qsa_a_short.iso_sequence_lengths.tolist() == [7, 0]
+    assert qsa_a_short.iso_raw_state_slot_ids.tolist() == [1, -1]
+    assert qsa_b_short.iso_sequence_lengths.tolist() == [0, 0]
+    assert qsa_b_short.iso_raw_state_slot_ids.tolist() == [-1, -1]
+
+    gdn.num_tokens.fill_(0)
+    qsa_iso.sequence_lengths.fill_(0)
+    _, _, qsa_a_empty, qsa_b_empty = decoder_mod._split_prefill_metadata(gdn, qsa_iso, half=4)
+    assert qsa_a_empty.iso_sequence_lengths.tolist() == [0, 0]
+    assert qsa_a_empty.iso_raw_state_slot_ids.tolist() == [-1, -1]
+    assert qsa_b_empty.iso_sequence_lengths.tolist() == [0, 0]
+    assert qsa_b_empty.iso_raw_state_slot_ids.tolist() == [-1, -1]
+
+
+def test_calibration_transient_context_suspends_persistent_storage_and_restores_cpu():
+    """_calibration_transient_context clears persistent, numeric, and device-constant scopes."""
+    from contextlib import contextmanager
+    from ignition.preparation.persistent import _ACTIVE_STORAGE, active_core_storage
+    from ignition.preparation.tensor_metadata import NumericStorage, _NUMERIC_STORAGE
+    from hyperflare_recipes.recipes.qwen38.isoindex_calibration import _calibration_transient_context
+
+    transient_events: list[str] = []
+
+    class _FakeCoreStorage:
+        @contextmanager
+        def transient(self):
+            transient_events.append("enter")
+            try:
+                yield
+            finally:
+                transient_events.append("exit")
+
+    fake_storage = _FakeCoreStorage()
+    numeric = NumericStorage()
+    try:
+        from b12x._lib import device_constants as dc
+    except ImportError:
+        dc = None
+
+    outer_const_scope = dc.DeviceConstantScope() if dc is not None else None
+    outer_const_cm = (
+        dc.persistent_constant_allocator(None, scope=outer_const_scope)
+        if dc is not None
+        else None
+    )
+
+    active_tok = _ACTIVE_STORAGE.set(fake_storage)
+    try:
+        with numeric:
+            if outer_const_cm is not None:
+                outer_const_cm.__enter__()
+            try:
+                with _calibration_transient_context(fake_storage, "cpu"):
+                    assert active_core_storage() is None
+                    assert _NUMERIC_STORAGE.get() is None
+                    if dc is not None:
+                        inner_scope = dc.active_scope()
+                        assert inner_scope is not outer_const_scope
+                        assert inner_scope.allocator is None
+                        dc.get_device_constant(
+                            "isoindex_cal_probe",
+                            "cpu",
+                            lambda dev, alloc: alloc((4,), dtype=torch.float32),
+                        )
+                        assert len(inner_scope) == 1
+                        assert len(outer_const_scope) == 0
+
+                # Outer contexts are fully restored and the calibration constant scope was cleared.
+                assert active_core_storage() is fake_storage
+                assert _NUMERIC_STORAGE.get() is numeric
+                assert transient_events == ["enter", "exit"]
+                if dc is not None:
+                    assert dc.active_scope() is outer_const_scope
+                    assert len(inner_scope) == 0
+                    assert len(outer_const_scope) == 0
+
+                # Exception path also restores all scopes and clears transient constants.
+                with pytest.raises(RuntimeError, match="boom"):
+                    with _calibration_transient_context(fake_storage, "cpu"):
+                        assert active_core_storage() is None
+                        if dc is not None:
+                            err_scope = dc.active_scope()
+                            dc.get_device_constant(
+                                "isoindex_cal_err_probe",
+                                "cpu",
+                                lambda dev, alloc: alloc((2,), dtype=torch.float32),
+                            )
+                        raise RuntimeError("boom")
+                assert active_core_storage() is fake_storage
+                assert _NUMERIC_STORAGE.get() is numeric
+                if dc is not None:
+                    assert dc.active_scope() is outer_const_scope
+                    assert len(err_scope) == 0
+            finally:
+                if outer_const_cm is not None:
+                    outer_const_cm.__exit__(None, None, None)
+    finally:
+        _ACTIVE_STORAGE.reset(active_tok)
+
+
+def test_dflash_prepared_target_state_isoindex_128_pages_and_sentinels_cpu():
+    """dflash.PreparedTargetState.begin_runtime builds 128-token slots and IsoIndex sentinels."""
+    dflash_mod = _require_module("hyperflare_recipes.recipes.qwen38.dflash")
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+
+    PreparedTargetState = dflash_mod.PreparedTargetState
+
+    device = torch.device("cpu")
+    rows, width = 2, 3
+    tokens = rows * width
+    requests = DeviceRequestState.allocate(device, capacity=4)
+    inputs = DecoderInputs.allocate(device, context=512, tokens=tokens, capacity=4, vision=False, page_size=128)
+    inputs.row_slot_ids[:rows].copy_(torch.tensor([1, 3], dtype=torch.int32))
+    inputs.row_generations[:rows].copy_(torch.tensor([5, 6], dtype=torch.int64))
+    inputs.live_rows.fill_(rows)
+    rope_delta = torch.tensor([[0], [10], [20], [30]], dtype=torch.int64)
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(page_size=128, isoindex_lsb_bits=4),
+        reserved_region=lambda name: rope_delta if name == "rope_delta" else None,
+    )
+    owner = SimpleNamespace(
+        inputs=inputs,
+        requests=requests,
+        pool=pool,
+        context=512,
+        previous_accepted=torch.ones(4, dtype=torch.int32),
+    )
+    page_table = torch.tensor([[7, 9, 11, 13], [2, 4, 6, 8]], dtype=torch.int32)
+    meta = SimpleNamespace(
+        token_ids=torch.tensor([10, 11, 12, 0, 0, 0], dtype=torch.int64),
+        starts=torch.tensor([126, 0], dtype=torch.int64),
+        lengths=torch.tensor([3, 0], dtype=torch.int32),
+        requests=torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64),
+        positions=torch.tensor([126, 127, 128, -1, -1, -1], dtype=torch.int64),
+        state_rows=torch.tensor([2, 0], dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 3, 3], dtype=torch.int32),
+        live_counts=torch.tensor([3, 1], dtype=torch.int32),
+        page_table=page_table,
+        max_query_tokens=width,
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+    )
+    target_state = PreparedTargetState(owner, meta)
+    assert target_state.page_size == 128
+    assert target_state.has_isoindex is True
+
+    rt = target_state.begin_runtime(meta)
+    assert rt.qsa.request_ids.tolist() == [0, 0, 0, -1, -1, -1]
+    assert rt.qsa.iso_request_ids.tolist() == [0, 0, 0, 2, 2, 2]
+    assert rt.qsa.iso_query_positions.tolist() == [126, 127, 128, 0, 0, 0]
+    assert rt.qsa.iso_sequence_lengths.tolist() == [129, 0, 0]
+    assert rt.qsa.iso_raw_state_slot_ids.tolist() == [2, -1, -1]
+    assert rt.qsa.slot_mapping.tolist() == [
+        7 * 128 + 126,
+        7 * 128 + 127,
+        9 * 128 + 0,
+        -1,
+        -1,
+        -1,
+    ]
+    # rope_delta[state_rows[0] == 2] == 20 -> rope positions [146, 147, 148] for active rows.
+    assert rt.qsa.rope_positions[:, 0].tolist() == [146, 147, 148, -1, -1, -1]
+
+    # Explicit rotary_positions overrides rope_delta cleanly.
+    meta_rot = SimpleNamespace(
+        **{**meta.__dict__, "rotary_positions": torch.arange(tokens, dtype=torch.int64)[:, None].expand(tokens, 3)}
+    )
+    rt_rot = target_state.begin_runtime(meta_rot)
+    assert rt_rot.qsa.rope_positions[:, 0].tolist() == [0, 1, 2, -1, -1, -1]

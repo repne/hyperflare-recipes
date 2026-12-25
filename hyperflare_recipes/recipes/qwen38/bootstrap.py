@@ -103,7 +103,7 @@ from .state import (
     HybridStatePool,
     StateTransferMetadata,
 )
-from .tuning import preparation_session
+from .tuning import base_session_namespace, preparation_session
 from .vision import PreparedVision, VisionScratch
 from ignition.preparation.bootstrap import BasePreparationConfig
 
@@ -1148,27 +1148,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         moe_prefill_activation=config.moe_prefill_activation,
         lock_gpu_clocks=config.lock_gpu_clocks,
         device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
-        namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
-                   "shard_hyperconnections": config.shard_hyperconnections,
-                   "force_moe_decode_a16": config.force_moe_decode_a16,
-                   **({"moe_prefill_activation": config.moe_prefill_activation}
-                      if config.moe_prefill_activation is not None else {}),
-                   **({"force_dense_a16": True} if config.force_dense_a16 else {}),
+        namespace={**base_session_namespace(manifest=manifest, config=config, world_size=shard.world_size, steering_sha256=steering_hex),
                    "speculative_method": config.speculative_method,
                    **({"tether": tether_identity} if has_tether else {}),
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                    **({"language_model_only": True} if config.image_concurrency == 0 else {}),
-                   **({"online_mxfp8_scope": config.online_mxfp8_scope}
-                      if config.online_mxfp8_scope != "all" else {}),
-                   **({"expert_scale_compression": config.expert_scale_compression}
-                      if config.expert_scale_compression is not None else {}),
-                   **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                    **({"isoindex_mode": config.isoindex_mode, "isoindex_z": config.isoindex_z,
                        "isoindex_gauges_sha256": isoindex_sha256,
                        "isoindex_position_axes": config.isoindex_position_axes}
-                      if config.isoindex_enabled else {}),
-                   **({} if config.target_head_quantization is None else {
-                       "target_head_quantization": config.target_head_quantization})},
+                      if config.isoindex_enabled else {})},
         forward_namespace=tiered.identity_fields(),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -1637,13 +1625,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         cache_regions = [
             history_region(
                 buffers,
-                f"cache.{layer}.{name}",
-                getattr(value, name),
+                f"cache.{layer}.{spec.attr}",
+                getattr(value, spec.attr),
                 contract_proto.PAGED_KEY_VALUE,
-                tokens_per_record=4 if name in ("compressed_k_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale") else 1,
+                tokens_per_record=spec.tokens_per_record,
             )
             for layer, value in (final_cache or cache).items()
-            for name in value.PAGE_FIELDS
+            for spec in value.PAGE_FIELD_SPECS
         ]
         buffers["request_pending_token"] = requests.pending_token
         image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None

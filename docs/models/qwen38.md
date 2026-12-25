@@ -193,13 +193,15 @@ Custom datasets where every document carries one of the standard domain tags
 per-domain NoPE blend weights; datasets with untagged or custom-tagged
 documents fall back to sample-count pooling across all documents. Target weight
 identity (`--reuse-weights`) includes the IsoIndex mode (`2+4b` vs. `2+2b`) and
-calibration corpus digest (not the host file path), while `--isoindex-z` is
-deployment-scoped and reuses stored target weights.
+calibration corpus digest (not the host file path, plus the effective
+per-document token cap when checkpoint context is below 16,384 tokens), while
+`--isoindex-z` is deployment-scoped and reuses stored target weights.
 
 #### CLI options (`Qwen4Parameters`)
 
 All secondary flags require `--isoindex`. Planning also requires SM120/SM121
-GPUs and 128-aligned checkpoint context and `--prefill-chunk`.
+GPUs, a FlashInfer/b12x build with `b12x.attention.isoindex`, and 128-aligned
+checkpoint context and `--prefill-chunk-size`.
 
 | Flag | Values / Metavar | Default | Behavior |
 |---|---|---|---|

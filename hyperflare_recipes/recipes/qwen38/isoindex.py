@@ -9,9 +9,10 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+import importlib.util
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -46,10 +47,60 @@ ISOINDEX_GAUGE_KEYS = (
 ISOINDEX_TABLE_KEYS = (
     "tables_lut",
     "tables_sub_thresh",
-    "tables_dummy_f32",
-    "tables_dummy_i64",
 )
 ISOINDEX_SIDECAR_KEYS = (*ISOINDEX_GAUGE_KEYS, *ISOINDEX_TABLE_KEYS)
+
+
+class QSAPageFieldSpec(NamedTuple):
+    """Per-page tensor metadata shared across allocation, resizing, checkpoints, and export."""
+
+    attr: str
+    storage_name: str
+    boundary_suffix: str
+    pin_in_device: bool
+    tokens_per_record: int
+
+
+def resize_qsa_pages(
+    state,
+    pages: int,
+    *,
+    metadata_mode=None,
+    storage=None,
+    prefix: str = "",
+    backed_pages: int | None = None,
+):
+    """Reallocate paged QSA/IsoIndex cache pools while preserving raw selector slots."""
+    if type(pages) is not int or pages <= 0:
+        raise ValueError("QSA page capacity must be positive")
+    import torch
+
+    def pages_like(value: torch.Tensor, name: str, *, pin_in_device: bool) -> torch.Tensor:
+        shape = (pages, *value.shape[1:])
+        if metadata_mode is not None:
+            from ignition.preparation.deferred import deferred_tensor
+
+            return deferred_tensor(shape, dtype=value.dtype, device=value.device, mode=metadata_mode)
+        if storage is not None:
+            options = {"pin_in_device": True} if pin_in_device else {}
+            return storage.device_allocate(
+                prefix + name,
+                shape,
+                value.dtype,
+                group="KV_PAGES",
+                maximum=pages,
+                units=backed_pages,
+                **options,
+            )
+        return torch.zeros(shape, dtype=value.dtype, device=value.device)
+
+    updates = {
+        spec.attr: pages_like(
+            getattr(state, spec.attr), spec.storage_name, pin_in_device=spec.pin_in_device
+        )
+        for spec in state.PAGE_FIELD_SPECS
+    }
+    return replace(state, **updates)
 
 
 def b12x_isoindex_module():
@@ -81,8 +132,6 @@ def pack_isoindex_sidecar(gauge, tables) -> dict[str, torch.Tensor]:
         "gauge_rad128": gauge.rad128,
         "tables_lut": tables.lut,
         "tables_sub_thresh": tables.sub_thresh,
-        "tables_dummy_f32": tables.dummy_f32,
-        "tables_dummy_i64": tables.dummy_i64,
     }
 
 
@@ -103,8 +152,6 @@ def unpack_isoindex_binding_kwargs(flat: Mapping[str, Any], lsb_bits: int) -> di
         lsb_bits=lsb_bits,
         lut=out.pop("tables_lut"),
         sub_thresh=out.pop("tables_sub_thresh"),
-        dummy_f32=out.pop("tables_dummy_f32"),
-        dummy_i64=out.pop("tables_dummy_i64"),
     )
     return out
 
@@ -301,9 +348,6 @@ class IsoIndexParameters(ParameterGroup):
     =====  =============  ==========  =============  =================
     """
 
-    manifest_prefix: ClassVar[str | None] = "isoindex"
-    dict_section: ClassVar[str | None] = "isoindex"
-
     enabled: bool = param(
         False,
         flag="--isoindex",
@@ -400,6 +444,14 @@ class IsoIndexParameters(ParameterGroup):
             raise UsageError("--isoindex-z must be a finite positive float")
         if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
             raise UsageError("--isoindex requires SM120/SM121 GPUs")
+        try:
+            has_b12x_isoindex = importlib.util.find_spec("b12x.attention.isoindex") is not None
+        except ModuleNotFoundError:
+            has_b12x_isoindex = False
+        if not has_b12x_isoindex:
+            raise UsageError(
+                "--isoindex requires FlashInfer/b12x with b12x.attention.isoindex support"
+            )
 
         if self.calibration_dataset is not None:
             dataset_path = Path(self.calibration_dataset).expanduser()
@@ -428,7 +480,7 @@ class IsoIndexParameters(ParameterGroup):
         if context.root is not None:
             if context.root.prefill_chunk % ISOINDEX_PAGE_TOKENS:
                 raise UsageError(
-                    f"--isoindex requires --prefill-chunk divisible by {ISOINDEX_PAGE_TOKENS}"
+                    f"--isoindex requires --prefill-chunk-size divisible by {ISOINDEX_PAGE_TOKENS}"
                 )
 
     def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
@@ -448,7 +500,7 @@ class IsoIndexParameters(ParameterGroup):
         world_size = context.world_size or 1
         root = context.root
         spec = None if root is None else root.speculation
-        has_spec = spec is not None and spec.draft_tokens > 0
+        has_spec = spec is not None
         spec_method = (spec.method or "mtp") if has_spec else None
         has_classic_mtp = spec_method == "mtp"
         speculative_tokens = 7 if has_spec else 0
@@ -479,13 +531,14 @@ class IsoIndexParameters(ParameterGroup):
         )
 
     def manifest_parameters(self, context: ParameterContext):
-        del context
         if not self.enabled:
             return []
         from .isoindex_calibration import (
             CALIBRATION_VERSION,
+            DEFAULT_MAX_DOC_TOKENS,
             calibration_corpus_path,
             calibration_corpus_sha256,
+            effective_calibration_max_doc_tokens,
         )
 
         corpus = (
@@ -494,11 +547,19 @@ class IsoIndexParameters(ParameterGroup):
             else Path(self.calibration_dataset).expanduser()
         )
         try:
-            digest = f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256(corpus)}"
+            corpus_sha = calibration_corpus_sha256(corpus)
         except OSError as exc:
             raise UsageError(
                 f"failed to read IsoIndex calibration dataset {corpus}: {exc}"
             ) from exc
+        context_tokens = (
+            None
+            if context.checkpoint is None or context.checkpoint.context is None
+            else int(context.checkpoint.context)
+        )
+        cal_max = effective_calibration_max_doc_tokens(context_tokens)
+        suffix = "" if cal_max == DEFAULT_MAX_DOC_TOKENS else f":max{cal_max}"
+        digest = f"calibrated:v{CALIBRATION_VERSION}:{corpus_sha}{suffix}"
         return [
             ("qwen4.isoindex_mode", ParameterScope.TARGET_WEIGHT, self.mode),
             ("qwen4.isoindex_z", ParameterScope.DEPLOYMENT, float(self.z_param)),
@@ -550,7 +611,7 @@ class LayerIsoIndexGauge:
         )
 
 
-@weight_container(("lut", "sub_thresh", "dummy_f32", "dummy_i64"))
+@weight_container(("lut", "sub_thresh"))
 @dataclass(frozen=True)
 class IsoIndexRuntimeTables:
     """Relocatable persistent IsoIndex codec tables shared across target QSA layers."""
@@ -558,8 +619,6 @@ class IsoIndexRuntimeTables:
     lsb_bits: int
     lut: torch.Tensor
     sub_thresh: torch.Tensor
-    dummy_f32: torch.Tensor
-    dummy_i64: torch.Tensor
 
     def as_b12x_tables(self) -> b12x_isoindex.IsoIndexTables:
         module = b12x_isoindex_module()
@@ -568,8 +627,6 @@ class IsoIndexRuntimeTables:
             lsb_bits=self.lsb_bits,
             lut=self.lut,
             sub_thresh=self.sub_thresh,
-            dummy_f32=self.dummy_f32,
-            dummy_i64=self.dummy_i64,
         )
 
 
@@ -586,20 +643,11 @@ class IsoIndexSidecar:
 
     @property
     def allocated_bytes(self) -> int:
-        total = (
-            self.tables.lut.nbytes
-            + self.tables.sub_thresh.nbytes
-            + self.tables.dummy_f32.nbytes
-            + self.tables.dummy_i64.nbytes
-        )
+        total = self.tables.lut.nbytes + self.tables.sub_thresh.nbytes
         for layer in self.layers.values():
-            total += (
-                layer.mu_k_nope.nbytes
-                + layer.gq_rope.nbytes
-                + layer.gk_rope.nbytes
-                + layer.GQ_nope.nbytes
-                + layer.GK_nope.nbytes
-                + layer.rad128.nbytes
+            total += sum(
+                getattr(layer, name).nbytes
+                for name in ("mu_k_nope", "gq_rope", "gk_rope", "GQ_nope", "GK_nope", "rad128")
             )
         return total
 
@@ -615,6 +663,7 @@ class IsoIndexSidecar:
     ) -> IsoIndexSidecar:
         import torch
         from ignition.preparation.persistent import persistent_empty
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         module = b12x_isoindex_module()
         load_gauges = b12x_isoindex_symbol("load_gauges")
@@ -629,7 +678,11 @@ class IsoIndexSidecar:
         def persist(tensor: torch.Tensor) -> torch.Tensor:
             cpu_tensor = tensor.contiguous()
             if dev.type == "cuda":
-                return persistent_empty(cpu_tensor.shape, cpu_tensor.dtype, dev).copy_(cpu_tensor)
+                persisted = persistent_empty(cpu_tensor.shape, cpu_tensor.dtype, dev).copy_(
+                    cpu_tensor
+                )
+                record_numeric_tensor(persisted)
+                return persisted
             return cpu_tensor.to(device=dev, dtype=cpu_tensor.dtype).contiguous()
 
         layer_entries = {
@@ -648,8 +701,6 @@ class IsoIndexSidecar:
             lsb_bits=int(lsb_bits),
             lut=persist(raw_tables.lut),
             sub_thresh=persist(raw_tables.sub_thresh),
-            dummy_f32=persist(raw_tables.dummy_f32),
-            dummy_i64=persist(raw_tables.dummy_i64),
         )
         return cls(
             layers=MappingProxyType(layer_entries),
@@ -675,13 +726,14 @@ class IsoIndexQSAState:
     raw_interval_start_positions: torch.Tensor
     lsb_bits: int = 4
 
-    PAGE_FIELDS: ClassVar[tuple[str, ...]] = (
-        "main_k_cache",
-        "main_v_cache",
-        "isoindex_msb",
-        "isoindex_lsb",
-        "isoindex_scale",
+    PAGE_FIELD_SPECS: ClassVar[tuple[QSAPageFieldSpec, ...]] = (
+        QSAPageFieldSpec("main_k_cache", "key", "boundary_key", False, 1),
+        QSAPageFieldSpec("main_v_cache", "value", "boundary_value", False, 1),
+        QSAPageFieldSpec("isoindex_msb", "iso_msb", "boundary_msb", True, 4),
+        QSAPageFieldSpec("isoindex_lsb", "iso_lsb", "boundary_lsb", True, 4),
+        QSAPageFieldSpec("isoindex_scale", "iso_scale", "boundary_scale", True, 4),
     )
+    PAGE_FIELDS: ClassVar[tuple[str, ...]] = tuple(spec.attr for spec in PAGE_FIELD_SPECS)
 
     @property
     def selector_cache_anchor(self) -> torch.Tensor:
@@ -741,48 +793,20 @@ class IsoIndexQSAState:
         prefix: str = "",
         backed_pages: int | None = None,
     ) -> IsoIndexQSAState:
-        if type(pages) is not int or pages <= 0:
-            raise ValueError("IsoIndex page capacity must be positive")
-        import torch
-
-        def pages_like(value: torch.Tensor, name: str, **options) -> torch.Tensor:
-            if metadata_mode is not None:
-                from ignition.preparation.deferred import deferred_tensor
-
-                return deferred_tensor(
-                    (pages, *value.shape[1:]),
-                    dtype=value.dtype,
-                    device=value.device,
-                    mode=metadata_mode,
-                )
-            if storage is not None:
-                return storage.device_allocate(
-                    prefix + name,
-                    (pages, *value.shape[1:]),
-                    value.dtype,
-                    group="KV_PAGES",
-                    maximum=pages,
-                    units=backed_pages,
-                    **options,
-                )
-            return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
-
-        return IsoIndexQSAState(
-            main_k_cache=pages_like(self.main_k_cache, "key"),
-            main_v_cache=pages_like(self.main_v_cache, "value"),
-            isoindex_msb=pages_like(self.isoindex_msb, "iso_msb", pin_in_device=True),
-            isoindex_lsb=pages_like(self.isoindex_lsb, "iso_lsb", pin_in_device=True),
-            isoindex_scale=pages_like(self.isoindex_scale, "iso_scale", pin_in_device=True),
-            raw_k_ring=self.raw_k_ring,
-            raw_logical_positions=self.raw_logical_positions,
-            raw_rope_positions=self.raw_rope_positions,
-            raw_interval_start_positions=self.raw_interval_start_positions,
-            lsb_bits=self.lsb_bits,
+        return resize_qsa_pages(
+            self,
+            pages,
+            metadata_mode=metadata_mode,
+            storage=storage,
+            prefix=prefix,
+            backed_pages=backed_pages,
         )
 
 
 __all__ = [
     "ISOINDEX_GAUGE_KEYS",
+    "QSAPageFieldSpec",
+    "resize_qsa_pages",
     "ISOINDEX_MODES",
     "ISOINDEX_PAGE_TOKENS",
     "ISOINDEX_PRECISIONS",

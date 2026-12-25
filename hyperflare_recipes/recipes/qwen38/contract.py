@@ -45,7 +45,7 @@ def checkpoint_encoding(name, dtype, shape):
     if (
         name.endswith((".main_k_cache", ".main_v_cache"))
         and str(dtype) == "torch.float8_e4m3fn"
-        and tuple(shape) in ((64, 2, 256), (128, 2, 256), (128, 1, 256))
+        and tuple(shape) in ((64, 2, 256), (128, 2, 256))
     ):
         return c.CodecEncoding.FP8_PAGE_512
     return c.default_field_encoding(name, dtype, shape)

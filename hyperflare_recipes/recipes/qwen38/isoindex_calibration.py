@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 import gc
 import gzip
 from hashlib import file_digest, sha256
@@ -142,6 +143,18 @@ def select_strided_query_indices(
     return list(range(q_start, int(chunk_len), int(q_stride)))
 
 
+def effective_calibration_max_doc_tokens(
+    context_tokens: int | None,
+    *,
+    max_doc_tokens: int = DEFAULT_MAX_DOC_TOKENS,
+) -> int:
+    """Return the 64-aligned calibration document truncation limit for ``context_tokens``."""
+    limit = int(max_doc_tokens)
+    if context_tokens is not None:
+        limit = min(limit, int(context_tokens))
+    return max(CALIBRATION_PAGE_SIZE, (limit // CALIBRATION_PAGE_SIZE) * CALIBRATION_PAGE_SIZE)
+
+
 def calibration_cache_key(
     *,
     headers_sha256: str,
@@ -189,15 +202,22 @@ def calibration_cache_path(
     return Path(tempfile.gettempdir()) / f"hyperflare-isoindex{uid_suffix}" / filename
 
 
-def _write_bytes_atomic(target: Path, data: bytes) -> None:
+def _write_atomic(target: Path, writer) -> bytes:
+    """Write ``target`` atomically via a sibling temp file, returning the written bytes."""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp{target.suffix}")
     try:
-        tmp.write_bytes(data)
+        writer(tmp)
+        payload = tmp.read_bytes()
         os.replace(tmp, target)
+        return payload
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _write_bytes_atomic(target: Path, data: bytes) -> None:
+    _write_atomic(target, lambda tmp: tmp.write_bytes(data))
 
 
 def _ensure_local_gauge_file(target: Path, payload: bytes) -> None:
@@ -544,6 +564,47 @@ def _reset_ple_table(table, device) -> None:
     table.ready.record(torch.cuda.current_stream(device))
 
 
+@contextmanager
+def _calibration_transient_context(core_storage, device):
+    """Route all calibration allocations into CoreStorage.transient() without touching persistent arenas."""
+    import torch
+    from ignition.preparation.persistent import _ACTIVE_STORAGE
+    from ignition.preparation.tensor_metadata import _NUMERIC_STORAGE
+
+    from hyperflare_recipes.components.weights import transient_storage_context
+
+    with transient_storage_context(core_storage):
+        cal_const_scope = None
+        stack = ExitStack()
+        try:
+            if core_storage is not None:
+                active_token = _ACTIVE_STORAGE.set(None)
+                stack.callback(_ACTIVE_STORAGE.reset, active_token)
+                numeric_token = _NUMERIC_STORAGE.set(None)
+                stack.callback(_NUMERIC_STORAGE.reset, numeric_token)
+                try:
+                    from b12x._lib.device_constants import (
+                        DeviceConstantScope,
+                        persistent_constant_allocator,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    cal_const_scope = DeviceConstantScope(None)
+                    stack.enter_context(
+                        persistent_constant_allocator(None, scope=cal_const_scope)
+                    )
+            yield
+        finally:
+            if cal_const_scope is not None:
+                cal_const_scope.clear()
+            stack.close()
+            # Release calibration frame references before CoreStorage.transient() checks for leaks.
+            gc.collect()
+            if torch.device(device).type == "cuda":
+                torch.cuda.synchronize(device)
+
+
 def _run_export_time_calibration(
     *,
     manifest,
@@ -571,8 +632,6 @@ def _run_export_time_calibration(
     from ignition.preparation.scratch import ScratchArena
     from ignition.progress import phase
 
-    from hyperflare_recipes.components.weights import transient_storage_context
-
     from .attention import QSAState
     from .bootstrap import _decoder_collectives
     from .decoder import DecoderScratch, PreparedDecoder
@@ -580,7 +639,7 @@ def _run_export_time_calibration(
     from .isoindex import b12x_isoindex_symbol
     from .sampling import DeviceRequestState
     from .state import HybridStatePool
-    from .tuning import preparation_session
+    from .tuning import base_session_namespace, preparation_session
 
     compute_gauge_moments = b12x_isoindex_symbol("compute_gauge_moments")
 
@@ -619,10 +678,7 @@ def _run_export_time_calibration(
         try:
             steering = getattr(weights, "steering", None)
             steering_hex = None if steering is None else steering.sha256.hex()
-            expert_scale_compression = getattr(config, "expert_scale_compression", None)
             online_mxfp8 = bool(getattr(config, "online_mxfp8", False))
-            online_mxfp8_scope = getattr(config, "online_mxfp8_scope", "all")
-            target_head_quantization = getattr(config, "target_head_quantization", None)
             with b12x_autotune_effort("off"):
                 cal_session = preparation_session(
                     compile_workers=1,
@@ -635,38 +691,13 @@ def _run_export_time_calibration(
                     checkpoint=g.name,
                     coordinator=coordinator,
                     namespace={
-                        "config": manifest.metadata_sha256["config.json"],
-                        "headers": manifest.headers_sha256,
-                        "world_size": shard.world_size,
-                        "shard_hyperconnections": config.shard_hyperconnections,
-                        "force_moe_decode_a16": config.force_moe_decode_a16,
-                        **(
-                            {"moe_prefill_activation": config.moe_prefill_activation}
-                            if config.moe_prefill_activation is not None
-                            else {}
-                        ),
-                        **({"force_dense_a16": True} if config.force_dense_a16 else {}),
-                        **(
-                            {"expert_scale_compression": expert_scale_compression}
-                            if expert_scale_compression is not None
-                            else {}
+                        **base_session_namespace(
+                            manifest=manifest,
+                            config=config,
+                            world_size=shard.world_size,
+                            steering_sha256=steering_hex,
                         ),
                         **({"online_mxfp8": True} if online_mxfp8 else {}),
-                        **(
-                            {"online_mxfp8_scope": online_mxfp8_scope}
-                            if online_mxfp8 and online_mxfp8_scope != "all"
-                            else {}
-                        ),
-                        **(
-                            {"steering_sidecar_sha256": steering_hex}
-                            if steering_hex is not None
-                            else {}
-                        ),
-                        **(
-                            {"target_head_quantization": target_head_quantization}
-                            if target_head_quantization is not None
-                            else {}
-                        ),
                         "isoindex_calibration": CALIBRATION_VERSION,
                     },
                     headroom_bytes=0,
@@ -904,13 +935,8 @@ def _run_export_time_calibration(
             if cal_session is not None:
                 cal_session.close()
 
-    with phase(progress, "Calibrate IsoIndex gauges", total=len(tokenized_docs)) as stage, transient_storage_context(core_storage):
-        try:
-            _run_pass(stage)
-        finally:
-            # Release the inner stack frame completely before CoreStorage.transient() checks for leaks.
-            gc.collect()
-            torch.cuda.synchronize(device)
+    with phase(progress, "Calibrate IsoIndex gauges", total=len(tokenized_docs)) as stage, _calibration_transient_context(core_storage, device):
+        _run_pass(stage)
 
     return per_layer_dom_docs, dict(dom_tok_counts), dict(dom_doc_counts)
 
@@ -947,10 +973,8 @@ def ensure_calibrated_gauges(
     g = manifest.geometry
     resolved_corpus = calibration_corpus_path() if corpus_path is None else Path(corpus_path).expanduser()
     corpus_sha = calibration_corpus_sha256(resolved_corpus)
-    cal_max_doc_tokens = min(int(max_doc_tokens), int(config.context))
-    cal_max_doc_tokens = max(
-        CALIBRATION_PAGE_SIZE,
-        (cal_max_doc_tokens // CALIBRATION_PAGE_SIZE) * CALIBRATION_PAGE_SIZE,
+    cal_max_doc_tokens = effective_calibration_max_doc_tokens(
+        int(config.context), max_doc_tokens=max_doc_tokens
     )
     cache_key = calibration_cache_key(
         headers_sha256=manifest.headers_sha256,
@@ -1040,17 +1064,9 @@ def ensure_calibrated_gauges(
             "reg_frac": str(reg_frac),
             "seed": str(seed),
         }
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_name(
-            f".{cache_path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp{cache_path.suffix}"
+        saved_bytes = _write_atomic(
+            cache_path, lambda tmp_path: save_gauges(gauges, tmp_path, metadata=metadata)
         )
-        try:
-            save_gauges(gauges, tmp_path, metadata=metadata)
-            saved_bytes = tmp_path.read_bytes()
-            os.replace(tmp_path, cache_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
 
     saved_bytes = _broadcast_bytes_from_rank0(saved_bytes, rank=shard.rank, group=group)
     assert saved_bytes is not None
@@ -1076,6 +1092,7 @@ __all__ = [
     "calibration_cache_path",
     "calibration_corpus_path",
     "calibration_corpus_sha256",
+    "effective_calibration_max_doc_tokens",
     "ensure_calibrated_gauges",
     "fit_multidomain_gauges_from_doc_moments",
     "load_calibration_mix",

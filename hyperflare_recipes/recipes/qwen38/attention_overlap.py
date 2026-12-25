@@ -17,11 +17,7 @@ from hyperflare_recipes.components.linear import (
 )
 from ignition.preparation.tuning import register_finalizer
 
-from .isoindex import (
-    b12x_isoindex_module,
-    bind_qsa_plan,
-    unpack_isoindex_binding_kwargs as _unpack_isoindex_binding_kwargs,
-)
+from .isoindex import b12x_isoindex_module, bind_qsa_plan
 
 _CONTEXTS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
@@ -33,11 +29,6 @@ _ISOINDEX_MUTABLE_BINDING_FIELDS = (
     "isoindex_msb", "isoindex_lsb", "isoindex_scale",
     "raw_k_ring", "raw_logical_positions",
     "raw_rope_positions", "raw_interval_start_positions", "output", "selected_positions",
-)
-_DYNAMIC_FIELDS = ("query", "index_query", "raw_index_key", "request_ids", "query_positions",
-                   "rope_positions", "sequence_lengths", "query_start_loc", "num_accepted_tokens", "is_prefilling")
-_ISOINDEX_SENTINEL_DYNAMIC_FIELDS = (
-    "iso_request_ids", "iso_query_positions", "iso_sequence_lengths", "iso_raw_state_slot_ids",
 )
 
 
@@ -63,11 +54,7 @@ class FunctionalQSA:
         self.read_names = tuple(
             name for name in attention.binding_kwargs if name not in self.mutable_fields
         )
-        dynamic_example = attention.dynamic()
-        if self.is_isoindex and "iso_request_ids" in dynamic_example:
-            self.dynamic_fields = (*_DYNAMIC_FIELDS, *_ISOINDEX_SENTINEL_DYNAMIC_FIELDS)
-        else:
-            self.dynamic_fields = _DYNAMIC_FIELDS
+        self.dynamic_fields = tuple(attention.dynamic())
         self.cache_only = attention.cache_only
         self.selection_only = attention.sparse is not None
         self.handle = next(_HANDLES)

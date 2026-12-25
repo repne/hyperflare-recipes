@@ -33,9 +33,11 @@ from ignition.preparation.tuning import declare, register_finalizer
 from .attention_overlap import ConcurrentAttention, FunctionalQSA
 from .isoindex import (
     IsoIndexQSAState,
+    QSAPageFieldSpec,
     b12x_isoindex_module,
     bind_qsa_plan,
     pack_isoindex_sidecar,
+    resize_qsa_pages,
     unpack_isoindex_binding_kwargs,
 )
 from .qsa_sharded import (
@@ -186,11 +188,12 @@ class QSAState:
     raw_rope_positions: torch.Tensor
     raw_interval_start_positions: torch.Tensor
 
-    PAGE_FIELDS: ClassVar[tuple[str, ...]] = (
-        "main_k_cache",
-        "main_v_cache",
-        "compressed_k_cache",
+    PAGE_FIELD_SPECS: ClassVar[tuple[QSAPageFieldSpec, ...]] = (
+        QSAPageFieldSpec("main_k_cache", "key", "boundary_key", False, 1),
+        QSAPageFieldSpec("main_v_cache", "value", "boundary_value", False, 1),
+        QSAPageFieldSpec("compressed_k_cache", "selector", "boundary_selector", True, 4),
     )
+    PAGE_FIELDS: ClassVar[tuple[str, ...]] = tuple(spec.attr for spec in PAGE_FIELD_SPECS)
 
     @property
     def selector_cache_anchor(self) -> torch.Tensor:
@@ -221,21 +224,14 @@ class QSAState:
         native execution. Rebind each prepared attention operator and recapture
         its graphs before use. Page contents are empty after this operation.
         """
-        if type(pages) is not int or pages <= 0:
-            raise ValueError("QSA page capacity must be positive")
-        def pages_like(value, name, **options):
-            if metadata_mode is not None:
-                from ignition.preparation.deferred import deferred_tensor
-
-                return deferred_tensor((pages, *value.shape[1:]), dtype=value.dtype,
-                                       device=value.device, mode=metadata_mode)
-            if storage is not None:
-                return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
-                    group="KV_PAGES", maximum=pages, units=backed_pages, **options)
-            return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
-        return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
-            pages_like(self.compressed_k_cache, "selector", pin_in_device=True), self.raw_k_ring,
-            self.raw_logical_positions, self.raw_rope_positions, self.raw_interval_start_positions)
+        return resize_qsa_pages(
+            self,
+            pages,
+            metadata_mode=metadata_mode,
+            storage=storage,
+            prefix=prefix,
+            backed_pages=backed_pages,
+        )
 
 
 @dataclass(frozen=True)
@@ -438,7 +434,8 @@ class PreparedAttention:
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, input_encoded=None,
                  dense_activation_mode: str = "auto",
-                 isoindex_gauge=None, isoindex_tables=None, isoindex_z: float = 1.0) -> None:
+                 isoindex_gauge=None, isoindex_tables=None, isoindex_z: float = 1.0,
+                 single_token_per_request: bool | None = None) -> None:
         if dense_activation_mode not in ("auto", "a16", "quantized"):
             raise ValueError("QSA dense_activation_mode must be 'auto', 'a16', or 'quantized'")
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
@@ -494,44 +491,49 @@ class PreparedAttention:
             None if use_sharded or cache_only or self.isoindex_enabled
             else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         )
+        if single_token_per_request is None:
+            single_token_per_request = self.tokens == batch and not cache_only
+        elif single_token_per_request and (self.tokens > batch or cache_only):
+            raise ValueError(
+                "single_token_per_request requires tokens <= batch and cache_only=False"
+            )
+        common_caps = dict(
+            device=source.device,
+            max_batch=batch,
+            kv_dtype=state.main_k_cache.dtype,
+            max_raw_state_slots=state.raw_k_ring.shape[0],
+            max_q_rows=self.tokens,
+            max_seq_len=context,
+            num_main_cache_pages=cache_pages,
+            num_compressed_cache_pages=cache_pages,
+            main_page_size=page_size,
+            compressed_page_size=page_size // 4,
+            max_speculative_tokens=draft_tokens,
+            q_heads=self.q_heads,
+            kv_heads=self.kv_heads,
+            rms_norm_eps=module.config.rms_norm_eps,
+            selected_forward_fp8=False,
+        )
         b12x_isoindex = b12x_isoindex_module() if self.isoindex_enabled else None
         if self.isoindex_enabled:
             pos_axes = self.isoindex_position_axes
             caps = b12x_isoindex.Caps(
-                device=source.device,
-                max_batch=batch,
-                kv_dtype=state.main_k_cache.dtype,
-                max_raw_state_slots=state.raw_k_ring.shape[0],
-                max_q_rows=self.tokens,
-                max_seq_len=context,
-                num_main_cache_pages=cache_pages,
-                num_compressed_cache_pages=cache_pages,
-                main_page_size=page_size,
-                compressed_page_size=page_size // 4,
-                max_speculative_tokens=draft_tokens,
+                **common_caps,
                 position_axes=pos_axes,
-                q_heads=self.q_heads,
-                kv_heads=self.kv_heads,
                 mrope_sections=(11, 11, 10) if pos_axes == 3 else None,
                 mrope_interleaved=(pos_axes == 3),
-                rms_norm_eps=module.config.rms_norm_eps,
                 lsb_bits=state.lsb_bits,
                 z_param=self.isoindex_z,
-                single_token_per_request=(self.tokens == batch and not cache_only),
-                selected_forward_fp8=False,
+                single_token_per_request=single_token_per_request,
             )
         else:
-            caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
-                            max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
-                            max_seq_len=context, num_main_cache_pages=cache_pages,
-                            num_compressed_cache_pages=cache_pages,
-                            main_page_size=page_size, compressed_page_size=page_size // 4,
-                            max_speculative_tokens=draft_tokens, position_axes=3,
-                            q_heads=self.q_heads, kv_heads=self.kv_heads,
-                            mrope_sections=(11, 11, 10), mrope_interleaved=True,
-                            rms_norm_eps=module.config.rms_norm_eps,
-                            score_workspace_bytes=score_workspace,
-                            selected_forward_fp8=False)
+            caps = qsa.Caps(
+                **common_caps,
+                position_axes=3,
+                mrope_sections=(11, 11, 10),
+                mrope_interleaved=True,
+                score_workspace_bytes=score_workspace,
+            )
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}

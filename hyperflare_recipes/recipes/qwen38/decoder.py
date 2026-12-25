@@ -1073,11 +1073,22 @@ class PreparedDecoder:
             )
             ba_shard_cols = ba_full_cols if ba_shard_tokens is not None else None
             iso_sidecar = getattr(weights, "isoindex", None)
+            state_max_tokens_per_row = int(
+                getattr(state, "width", None)
+                or getattr(getattr(state, "metadata", None), "max_query_tokens", None)
+                or 1
+            )
+            single_token_per_request = (
+                state.tokens == state.rows
+                and state_max_tokens_per_row == 1
+                and not is_cache_only
+            )
             iso_kwargs = (
                 dict(
                     isoindex_gauge=iso_sidecar.layers[index],
                     isoindex_tables=iso_sidecar.tables,
                     isoindex_z=iso_sidecar.z_param,
+                    single_token_per_request=single_token_per_request,
                 )
                 if is_qsa and iso_sidecar is not None and hasattr(qsa_states[index], "isoindex_msb")
                 else {}
@@ -2050,12 +2061,7 @@ class PreparedDecoder:
                 attention(attn_a_full, qsa_a, input_encoded_bases=bases_a)
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
-                    cache_anchor = getattr(
-                        attention.state,
-                        "selector_cache_anchor",
-                        getattr(attention.state, "compressed_k_cache", None),
-                    )
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, cache_anchor)
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.selector_cache_anchor)
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
@@ -2071,13 +2077,8 @@ class PreparedDecoder:
                 attn_b_full = cr_ag_1.finish(p_ag_b, mixed_b_sh)
                 bases_b, _ = self._unpack_att_full(index, attn_b_full)
                 attention(attn_b_full, qsa_b, input_encoded_bases=bases_b)
-                cache_anchor = getattr(
-                    attention.state,
-                    "selector_cache_anchor",
-                    getattr(attention.state, "compressed_k_cache", None),
-                )
                 self._finish_sharded_context_capture(
-                    capture, sharded_ctx_slots, dependencies=(attn_b_full, cache_anchor),
+                    capture, sharded_ctx_slots, dependencies=(attn_b_full, attention.state.selector_cache_anchor),
                 )
                 return residual, None
 
@@ -2454,12 +2455,7 @@ class PreparedDecoder:
                 mixed_a, _ = attn_hc.mix_runtime(res_a, norm_a)
                 attention(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    cache_anchor = getattr(
-                        attention.state,
-                        "selector_cache_anchor",
-                        getattr(attention.state, "compressed_k_cache", None),
-                    )
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, cache_anchor)
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.selector_cache_anchor)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer(capture, index - 1, res_a, res_b)

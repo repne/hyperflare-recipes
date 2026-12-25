@@ -7,6 +7,43 @@
 from ignition.preparation.tuning import RecordedPreparationSession
 
 
+def base_session_namespace(*, manifest, config, world_size: int, steering_sha256: str | None = None) -> dict:
+    """Shared projection/checkpoint identity fields for Qwen3.8/Qwen4 tuning sessions."""
+    expert_scale_compression = getattr(config, "expert_scale_compression", None)
+    online_mxfp8 = bool(getattr(config, "online_mxfp8", False))
+    online_mxfp8_scope = getattr(config, "online_mxfp8_scope", "all")
+    target_head_quantization = getattr(config, "target_head_quantization", None)
+    return {
+        "config": manifest.metadata_sha256["config.json"],
+        "headers": manifest.headers_sha256,
+        "world_size": world_size,
+        "shard_hyperconnections": config.shard_hyperconnections,
+        "force_moe_decode_a16": config.force_moe_decode_a16,
+        **(
+            {"moe_prefill_activation": config.moe_prefill_activation}
+            if config.moe_prefill_activation is not None
+            else {}
+        ),
+        **({"force_dense_a16": True} if config.force_dense_a16 else {}),
+        **(
+            {"online_mxfp8_scope": online_mxfp8_scope}
+            if online_mxfp8 and online_mxfp8_scope != "all"
+            else {}
+        ),
+        **(
+            {"expert_scale_compression": expert_scale_compression}
+            if expert_scale_compression is not None
+            else {}
+        ),
+        **({"steering_sidecar_sha256": steering_sha256} if steering_sha256 is not None else {}),
+        **(
+            {"target_head_quantization": target_head_quantization}
+            if target_head_quantization is not None
+            else {}
+        ),
+    }
+
+
 def preparation_session(*, device, checkpoint, namespace=None, forward_namespace=None, coordinator=None,
                         headroom_bytes=0, benchmark_storage=None, compile_workers=None, tuning_replica=None,
                         autotune_effort="default", native_dense_activations=False, force_dense_a16=False,

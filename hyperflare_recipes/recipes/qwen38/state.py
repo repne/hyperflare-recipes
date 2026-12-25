@@ -148,6 +148,8 @@ class HybridStateLayout(StateLayout):
             raise ValueError("IsoIndex hybrid state requires page_size=128")
         if position_axes not in (1, 3):
             raise ValueError("hybrid state position_axes must be 1 or 3")
+        if isoindex_lsb_bits is None and position_axes != 3:
+            raise ValueError("non-IsoIndex hybrid state requires position_axes=3")
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
         TensorParallelShard(0, world_size)
@@ -838,21 +840,8 @@ class PreparedCheckpointCaches:
         for states, prefixes, draft in groups:
             ring = states[0].raw_k_ring.shape[1]
             axes = states[0].raw_rope_positions.shape[2]
-            is_iso = hasattr(states[0], "isoindex_msb")
-            page_fields = (
-                (
-                    ("main_k_cache", "boundary_key"),
-                    ("main_v_cache", "boundary_value"),
-                    ("isoindex_msb", "boundary_msb"),
-                    ("isoindex_lsb", "boundary_lsb"),
-                    ("isoindex_scale", "boundary_scale"),
-                )
-                if is_iso
-                else (
-                    ("main_k_cache", "boundary_key"),
-                    ("main_v_cache", "boundary_value"),
-                    ("compressed_k_cache", "boundary_selector"),
-                )
+            page_fields = tuple(
+                (spec.attr, spec.boundary_suffix) for spec in states[0].PAGE_FIELD_SPECS
             )
             for state in states:
                 if state.raw_k_ring.shape[0] < slots + 1 or state.raw_k_ring.shape[1] != ring:
