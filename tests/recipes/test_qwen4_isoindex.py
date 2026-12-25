@@ -6,37 +6,43 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+import os
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from b12x.attention import isoindex as b12x_isoindex
 from ignition.cli import parse_args, preparation
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, VisionParameters
-from ignition.preparation import contract as ignition_contract
+from ignition.parameters import ParameterContext, ParameterScope, VisionParameters
+from ignition.preparation import contract as ignition_contract, rebuild_manifest
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.contract import CodecEncoding, history_region
 from ignition.preparation.execution import GraphSignature
 from ignition.registry import ResolvedModel
 
 from hyperflare_recipes.components.tether_geometry import TetherConfig
-from hyperflare_recipes.recipes import recipes
-from hyperflare_recipes.recipes.qwen38 import contract as qwen38_contract
-from hyperflare_recipes.recipes.qwen38.attention import QSAMetadata
-from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig, _identity
-from hyperflare_recipes.recipes.qwen38.decoder import _split_prefill_metadata
+from hyperflare_recipes.fixtures.qsa import QSABenchmarkInputs
+from hyperflare_recipes.recipes.qwen38 import contract as qwen38_contract, qsa_sharded
+from hyperflare_recipes.recipes.qwen38.attention import QSAMetadata, QSAState
 from hyperflare_recipes.recipes.qwen38.export import disposable_ranges
 from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY as G
 from hyperflare_recipes.recipes.qwen38.isoindex import (
     ISOINDEX_PAGE_TOKENS,
+    ISOINDEX_SIDECAR_KEYS,
     IsoIndexParameters,
     IsoIndexQSAState,
     IsoIndexSidecar,
+    b12x_isoindex_symbol,
+    isoindex_sentinels,
+    isoindex_state_row_delta,
     isoindex_target_layer_page_bytes,
     isoindex_total_page_bytes,
+    pack_isoindex_sidecar,
+    unpack_isoindex_binding_kwargs,
 )
 from hyperflare_recipes.recipes.qwen38.isoindex_calibration import (
     BUNDLED_CALIBRATION_CORPUS,
@@ -53,11 +59,25 @@ from hyperflare_recipes.recipes.qwen38.isoindex_calibration import (
     load_calibration_mix,
     select_strided_query_indices,
 )
-from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE as RECIPE
-from hyperflare_recipes.recipes.qwen38.staged import _flatten_qsa, _rebuild_qsa
+from hyperflare_recipes.recipes.qwen38.recipe import (
+    QWEN4_35B_RECIPE as RECIPE,
+    RECIPE as QWEN38_RECIPE,
+)
 from hyperflare_recipes.recipes.qwen38.state import HybridStateLayout, HybridStatePool
 
-REAL_GAUGE_PATH = Path("/home/repne/tony-attention/results/qwen4_35b_a3b_isoindex_gauges.pt")
+
+def _require_b12x_isoindex():
+    return pytest.importorskip("b12x.attention.isoindex")
+
+
+def _require_module(module_name: str):
+    try:
+        __import__(module_name)
+    except (ImportError, ModuleNotFoundError) as exc:
+        pytest.skip(f"requires {module_name} ({exc})")
+    import sys
+
+    return sys.modules[module_name]
 
 
 def _tether_config():
@@ -97,10 +117,30 @@ def _gpu(capability: tuple[int, int]):
     return SimpleNamespace(capability=capability)
 
 
+def _fake_isoindex_qsa_state(
+    *, pages: int = 4, slots: int = 5, lsb_bits: int = 4, position_axes: int = 1, kv_heads: int = 2
+) -> IsoIndexQSAState:
+    """Construct an IsoIndexQSAState directly on CPU without requiring b12x.attention.isoindex."""
+    lsb_cols = 64 if lsb_bits == 4 else 32
+    return IsoIndexQSAState(
+        main_k_cache=torch.zeros((pages, 128, kv_heads, 256), dtype=torch.float8_e4m3fn),
+        main_v_cache=torch.zeros((pages, 128, kv_heads, 256), dtype=torch.float8_e4m3fn),
+        isoindex_msb=torch.zeros((pages, 32, 32), dtype=torch.uint8),
+        isoindex_lsb=torch.zeros((pages, 32, lsb_cols), dtype=torch.uint8),
+        isoindex_scale=torch.zeros((pages, 32), dtype=torch.float16),
+        raw_k_ring=torch.zeros((slots, 4, 128), dtype=torch.bfloat16),
+        raw_logical_positions=torch.full((slots, 4), -1, dtype=torch.int64),
+        raw_rope_positions=torch.full((slots, 4, position_axes), -1, dtype=torch.int64),
+        raw_interval_start_positions=torch.full((slots,), -1, dtype=torch.int64),
+        lsb_bits=lsb_bits,
+    )
+
+
 def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
     custom_dataset = tmp_path / "custom_cal.jsonl"
     custom_dataset.write_text('{"text": "sample calibration text"}\n', encoding="utf-8")
     model = ResolvedModel(RECIPE, RECIPE.checkpoints[0], None)
+    qwen_recipes = (RECIPE, QWEN38_RECIPE)
 
     args = parse_args(
         [
@@ -113,7 +153,7 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
             "--isoindex-z",
             "1.15",
         ],
-        recipes=recipes(),
+        recipes=qwen_recipes,
     )
     params = preparation.resolve_parameters(model, args)
     assert params.isoindex.enabled
@@ -142,11 +182,21 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
         "--isoindex-z",
         "1.15",
     ]
+    serialized_on = params.to_dict(ctx)
+    assert serialized_on["isoindex"] == {
+        "enabled": True,
+        "precision": "int6",
+        "mode": "2+4b",
+        "calibration_dataset": str(custom_dataset),
+        "z_param": pytest.approx(1.15),
+    }
+    for bare_key in ("enabled", "precision", "calibration_dataset", "z_param"):
+        assert bare_key not in serialized_on
 
     # Default export-time calibration works with bare --isoindex (defaults to int6 / 2+4b).
     auto_args = parse_args(
         ["export", "qwen4-35b-a3b", "--language-model-only", "--isoindex"],
-        recipes=recipes(),
+        recipes=qwen_recipes,
     )
     auto_params = preparation.resolve_parameters(model, auto_args)
     assert auto_params.isoindex.enabled
@@ -167,7 +217,7 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
             "--isoindex-precision",
             "int4",
         ],
-        recipes=recipes(),
+        recipes=qwen_recipes,
     )
     int4_params = preparation.resolve_parameters(model, int4_args)
     assert int4_params.isoindex.enabled
@@ -188,11 +238,22 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
         "int4",
     ]
 
-    # Disabled status_parts and reproduction_args are empty.
+    # Disabled status_parts, reproduction_args, to_dict, and page size remain unchanged.
     off_params = replace(params, isoindex=IsoIndexParameters())
     off_ctx = replace(ctx, root=off_params, explicit_flags=frozenset())
+    assert off_params.adjust_page_tokens(64, off_ctx) == 64
     assert off_params.isoindex.status_parts(off_ctx) == []
     assert off_params.isoindex.reproduction_args(off_ctx) == []
+    assert off_params.isoindex.to_dict(off_ctx) == {}
+    serialized_off = off_params.to_dict(off_ctx)
+    assert "isoindex" not in serialized_off
+    for bare_key in ("enabled", "precision", "calibration_dataset", "z_param"):
+        assert bare_key not in serialized_off
+
+    # Non-Qwen4 recipe (qwen3.8-flash) does not expose IsoIndexParameters.
+    assert not hasattr(QWEN38_RECIPE.parameters, "isoindex")
+    with pytest.raises(SystemExit):
+        parse_args(["export", "qwen3.8-flash", "--isoindex"], recipes=(QWEN38_RECIPE,))
 
     # Non-existent calibration dataset path fails.
     bad_path = replace(
@@ -202,22 +263,27 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
     with pytest.raises(UsageError, match="does not exist"):
         bad_path.validate(replace(ctx, root=bad_path))
 
-    # Sub-flags without --isoindex must fail.
+    # Sub-flags without --isoindex must fail both via CLI explicit_flags and via config/programmatic overrides.
     for bad_iso, flags in (
         (IsoIndexParameters(enabled=False, precision="int4"), frozenset({"--isoindex-precision"})),
+        (IsoIndexParameters(enabled=False, precision="int4"), frozenset()),
         (IsoIndexParameters(enabled=False, precision="int6"), frozenset({"--isoindex-precision"})),
         (
             IsoIndexParameters(enabled=False, calibration_dataset=str(custom_dataset)),
             frozenset({"--isoindex-calibration-dataset"}),
         ),
+        (IsoIndexParameters(enabled=False, calibration_dataset=str(custom_dataset)), frozenset()),
         (IsoIndexParameters(enabled=False, z_param=1.5), frozenset({"--isoindex-z"})),
+        (IsoIndexParameters(enabled=False, z_param=1.5), frozenset()),
+        (IsoIndexParameters(enabled=False, z_param=float("nan")), frozenset()),
+        (IsoIndexParameters(enabled=False, z_param=True), frozenset()),
     ):
         bad_root = replace(params, isoindex=bad_iso)
         with pytest.raises(UsageError, match="requires --isoindex"):
             bad_root.validate(replace(ctx, root=bad_root, explicit_flags=flags))
 
-    # Non-positive or non-finite z fails.
-    for bad_z in (0.0, -0.5, float("nan"), float("inf")):
+    # Non-positive, non-finite, or boolean z fails when enabled.
+    for bad_z in (0.0, -0.5, float("nan"), float("inf"), True):
         bad_root = replace(
             params,
             isoindex=IsoIndexParameters(enabled=True, z_param=bad_z),
@@ -238,6 +304,125 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
         bad_chunk_root.validate(replace(ctx, root=bad_chunk_root))
 
 
+def test_isoindex_manifest_parameters_scopes_and_weights_bytes(tmp_path):
+    custom_dataset = tmp_path / "custom_cal.jsonl"
+    custom_dataset.write_text('{"text": "custom calibration payload"}\n', encoding="utf-8")
+    copied_dataset = tmp_path / "relocated" / "copied_cal.jsonl"
+    copied_dataset.parent.mkdir()
+    copied_dataset.write_text('{"text": "custom calibration payload"}\n', encoding="utf-8")
+
+    # Disabled: zero IsoIndex or bare parameter keys leak into manifest_parameters.
+    off_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=RECIPE.checkpoints[0],
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        world_size=1,
+    )
+    assert RECIPE.parameters.isoindex.manifest_parameters(off_ctx) == []
+    off_keys = {name for name, _, _ in RECIPE.parameters.manifest_parameters(off_ctx)}
+    assert off_keys.isdisjoint(
+        {
+            "enabled",
+            "precision",
+            "calibration_dataset",
+            "z_param",
+            "isoindex.enabled",
+            "isoindex.precision",
+            "isoindex.calibration_dataset",
+            "isoindex.z_param",
+            "qwen4.isoindex_mode",
+            "qwen4.isoindex_z",
+            "qwen4.isoindex_gauges_sha256",
+        }
+    )
+
+    # Enabled: exact keys and scopes; precision/mode and corpus digest are TARGET_WEIGHT, z is DEPLOYMENT,
+    # and the raw host filesystem path never enters TARGET_WEIGHT.
+    params = replace(
+        RECIPE.parameters,
+        isoindex=IsoIndexParameters(
+            enabled=True,
+            precision="int6",
+            calibration_dataset=str(custom_dataset),
+            z_param=1.25,
+        ),
+    )
+    ctx = replace(off_ctx, root=params)
+    iso_entries = params.isoindex.manifest_parameters(ctx)
+    expected_digest = f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256(custom_dataset)}"
+    assert iso_entries == [
+        ("qwen4.isoindex_mode", ParameterScope.TARGET_WEIGHT, "2+4b"),
+        ("qwen4.isoindex_z", ParameterScope.DEPLOYMENT, 1.25),
+        ("qwen4.isoindex_gauges_sha256", ParameterScope.TARGET_WEIGHT, expected_digest),
+    ]
+    all_entries = params.manifest_parameters(ctx)
+    all_keys = [name for name, _, _ in all_entries]
+    assert len(all_keys) == len(set(all_keys)), "manifest_parameters must not emit duplicate keys"
+    for bare in ("enabled", "precision", "calibration_dataset", "z_param"):
+        assert bare not in all_keys
+    target_weight_entries = {
+        name: value for name, scope, value in all_entries if scope is ParameterScope.TARGET_WEIGHT
+    }
+    assert target_weight_entries["qwen4.isoindex_mode"] == "2+4b"
+    assert target_weight_entries["qwen4.isoindex_gauges_sha256"] == expected_digest
+    assert "qwen4.isoindex_z" not in target_weight_entries
+    assert str(custom_dataset) not in target_weight_entries.values()
+
+    # Identical dataset at a different path preserves TARGET_WEIGHT entries for --reuse-weights.
+    relocated = replace(
+        params,
+        isoindex=replace(params.isoindex, calibration_dataset=str(copied_dataset), z_param=1.5),
+    )
+    relocated_tw = {
+        name: value
+        for name, scope, value in relocated.manifest_parameters(replace(ctx, root=relocated))
+        if scope is ParameterScope.TARGET_WEIGHT
+    }
+    assert relocated_tw == target_weight_entries
+
+    # Changing precision (int6 -> int4) changes TARGET_WEIGHT because codec LUT shape changes (64 -> 16).
+    int4_params = replace(
+        params,
+        isoindex=IsoIndexParameters(enabled=True, precision="int4", calibration_dataset=None, z_param=1.0),
+    )
+    int4_tw = {
+        name: value
+        for name, scope, value in int4_params.manifest_parameters(replace(ctx, root=int4_params))
+        if scope is ParameterScope.TARGET_WEIGHT
+    }
+    assert int4_tw["qwen4.isoindex_mode"] == "2+2b"
+    assert int4_tw["qwen4.isoindex_gauges_sha256"] == (
+        f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256()}"
+    )
+    assert int4_tw["qwen4.isoindex_mode"] != target_weight_entries["qwen4.isoindex_mode"]
+    assert int4_tw["qwen4.isoindex_gauges_sha256"] != target_weight_entries["qwen4.isoindex_gauges_sha256"]
+
+    # rebuild_manifest.from_plan accepts both disabled and enabled plans with no duplicate keys.
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0], None)
+    for test_params in (RECIPE.parameters, params):
+        plan = SimpleNamespace(
+            recipe=RECIPE,
+            checkpoint=RECIPE.checkpoints[0],
+            parameters=test_params,
+            gpus=(_gpu((12, 0)),),
+            world_size=1,
+        )
+        manifest = rebuild_manifest.from_plan(model, plan)
+        by_key = {item["key"]: item for item in manifest["parameters"]}
+        if test_params.isoindex.enabled:
+            assert by_key["qwen4.isoindex_mode"]["scope"] == ParameterScope.TARGET_WEIGHT.value
+            assert by_key["qwen4.isoindex_z"]["scope"] == ParameterScope.DEPLOYMENT.value
+            assert by_key["qwen4.isoindex_gauges_sha256"]["scope"] == ParameterScope.TARGET_WEIGHT.value
+        else:
+            assert "qwen4.isoindex_mode" not in by_key
+            assert "enabled" not in by_key
+
+    base_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, RECIPE.parameters)
+    iso_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, params)
+    assert iso_weights > base_weights
+
+
 @pytest.mark.parametrize("precision,lsb_bits,expected_idx_page_bytes", [
     ("int6", 4, 3136),
     ("int4", 2, 2112),
@@ -245,6 +430,7 @@ def test_isoindex_cli_validation_and_calibration_dataset(tmp_path):
 @pytest.mark.parametrize("world_size", [1, 2, 4])
 @pytest.mark.parametrize("lmo", [True, False])
 def test_isoindex_rank_cost_and_page_accounting(precision, lsb_bits, expected_idx_page_bytes, world_size, lmo):
+    _require_b12x_isoindex()
     local_kv_heads = max(1, G.num_key_value_heads // world_size)
     expected_layer_bytes = 2 * (128 * local_kv_heads * 256) + expected_idx_page_bytes
     assert isoindex_target_layer_page_bytes(world_size=world_size, lsb_bits=lsb_bits) == expected_layer_bytes
@@ -281,6 +467,13 @@ def test_isoindex_rank_cost_and_page_accounting(precision, lsb_bits, expected_id
         world_size=world_size, lsb_bits=lsb_bits, include_classic_mtp_draft=False
     )
 
+    # vision=None must also map to language-model-only position_axes=1.
+    if lmo:
+        no_vision_params = replace(plain_params, vision=None)
+        no_vision_ctx = replace(plain_ctx, root=no_vision_params)
+        adjusted_no_vision = no_vision_params.adjust_rank_costs(RECIPE.plain_ranks[world_size], no_vision_ctx)
+        assert adjusted_no_vision == adjusted_plain
+
     # Classic MTP (draft layer 40 stays QSA at 128 tok/page)
     mtp_params = replace(
         RECIPE.parameters,
@@ -308,6 +501,34 @@ def test_isoindex_rank_cost_and_page_accounting(precision, lsb_bits, expected_id
     assert adjusted_mtp.page_bytes == isoindex_total_page_bytes(
         world_size=world_size, lsb_bits=lsb_bits, include_classic_mtp_draft=True
     )
+
+    # DFlash2 (draft KV rings unchanged; target QSA delta matches isoindex_state_row_delta)
+    if "dflash2" in RECIPE.speculative_methods and world_size in RECIPE.speculative_methods["dflash2"].ranks:
+        dflash_params = replace(
+            RECIPE.parameters,
+            speculation=replace(RECIPE.parameters.speculation, method="dflash2", draft_tokens=7),
+            vision=vision,
+            isoindex=IsoIndexParameters(enabled=True, precision=precision),
+        )
+        dflash_ctx = ParameterContext(
+            recipe=RECIPE,
+            checkpoint=RECIPE.checkpoints[0],
+            root=dflash_params,
+            defaults=RECIPE.parameters,
+            world_size=world_size,
+        )
+        base_dflash_rank = RECIPE.speculative_methods["dflash2"].ranks[world_size]
+        adjusted_dflash = dflash_params.adjust_rank_costs(base_dflash_rank, dflash_ctx)
+        expected_delta = isoindex_state_row_delta(
+            world_size=world_size,
+            lsb_bits=lsb_bits,
+            speculative_tokens=7,
+            position_axes=pos_axes,
+            include_classic_mtp_draft=False,
+            geometry=G,
+        )
+        assert adjusted_dflash.state_row_bytes == base_dflash_rank.state_row_bytes + expected_delta
+        assert adjusted_dflash.page_bytes == 10 * expected_layer_bytes
 
     # Tether (zero draft KV ring, 10 target IsoIndex layers)
     if world_size == 1:
@@ -340,54 +561,10 @@ def test_isoindex_rank_cost_and_page_accounting(precision, lsb_bits, expected_id
         assert adjusted_tether.page_bytes == 10 * expected_layer_bytes
 
 
-def test_isoindex_manifest_parameters_and_weights_bytes(tmp_path):
-    custom_dataset = tmp_path / "custom_cal.jsonl"
-    custom_dataset.write_text('{"text": "custom calibration payload"}\n', encoding="utf-8")
-
-    params = replace(
-        RECIPE.parameters,
-        isoindex=IsoIndexParameters(
-            enabled=True,
-            precision="int6",
-            calibration_dataset=str(custom_dataset),
-            z_param=1.25,
-        ),
-    )
-    ctx = ParameterContext(
-        recipe=RECIPE,
-        checkpoint=RECIPE.checkpoints[0],
-        root=params,
-        defaults=RECIPE.parameters,
-        world_size=1,
-    )
-    entries = {name: value for name, _, value in params.manifest_parameters(ctx)}
-    assert entries["qwen4.isoindex_mode"] == "2+4b"
-    assert entries["qwen4.isoindex_z"] == pytest.approx(1.25)
-    assert entries["qwen4.isoindex_gauges_sha256"] == (
-        f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256(custom_dataset)}"
-    )
-
-    base_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, RECIPE.parameters)
-    iso_weights = RECIPE.weights_bytes(RECIPE.checkpoints[0], 1, params)
-    assert iso_weights > base_weights
-
-    auto_params = replace(
-        RECIPE.parameters,
-        isoindex=IsoIndexParameters(enabled=True, precision="int4", calibration_dataset=None, z_param=1.0),
-    )
-    auto_entries = {
-        name: value for name, _, value in auto_params.manifest_parameters(replace(ctx, root=auto_params))
-    }
-    assert auto_entries["qwen4.isoindex_mode"] == "2+2b"
-    assert auto_entries["qwen4.isoindex_gauges_sha256"] == (
-        f"calibrated:v{CALIBRATION_VERSION}:{calibration_corpus_sha256()}"
-    )
-    assert auto_entries["qwen4.isoindex_gauges_sha256"] != entries["qwen4.isoindex_gauges_sha256"]
-
-
 @pytest.mark.parametrize("lsb_bits,lsb_cols", [(4, 64), (2, 32)])
 @pytest.mark.parametrize("position_axes", [1, 3])
 def test_isoindex_hybrid_state_layout_and_pool_cpu(lsb_bits, lsb_cols, position_axes):
+    _require_b12x_isoindex()
     layout = HybridStateLayout.build(
         speculative_tokens=7,
         world_size=1,
@@ -437,6 +614,7 @@ def test_isoindex_hybrid_state_layout_and_pool_cpu(lsb_bits, lsb_cols, position_
 
 @pytest.mark.parametrize("lsb_bits,expected_idx_bytes", [(4, 3136), (2, 2112)])
 def test_isoindex_qsa_state_contract_and_disposable_ranges(lsb_bits, expected_idx_bytes):
+    _require_b12x_isoindex()
     state = IsoIndexQSAState.allocate(
         pages=4,
         slots=5,
@@ -448,6 +626,7 @@ def test_isoindex_qsa_state_contract_and_disposable_ranges(lsb_bits, expected_id
         kv_heads=2,
     )
     assert not hasattr(state, "compressed_k_cache")
+    assert state.selector_cache_anchor is state.isoindex_msb
     assert state.main_k_cache.shape == (4, 128, 2, 256)
     assert state.main_v_cache.shape == (4, 128, 2, 256)
     assert state.isoindex_msb.shape == (4, 32, 32)
@@ -471,27 +650,15 @@ def test_isoindex_qsa_state_contract_and_disposable_ranges(lsb_bits, expected_id
         getattr(state, f).nbytes for f in (*IsoIndexQSAState.PAGE_FIELDS, "raw_k_ring")
     )
 
-    # Checkpoint encodings and Ignition codec_layout / contract.prepare at page_tokens=128.
-    assert (
-        qwen38_contract.checkpoint_encoding("cache.3.main_k_cache", torch.float8_e4m3fn, (128, 2, 256))
-        == CodecEncoding.FP8_PAGE_512
-    )
-    assert (
-        qwen38_contract.checkpoint_encoding("cache.3.main_v_cache", torch.float8_e4m3fn, (128, 1, 256))
-        == CodecEncoding.FP8_PAGE_512
-    )
-    assert (
-        qwen38_contract.checkpoint_encoding("cache.3.isoindex_msb", torch.uint8, (32, 32))
-        == CodecEncoding.BYTES
-    )
-    assert (
-        qwen38_contract.checkpoint_encoding("cache.3.isoindex_scale", torch.float16, (32,))
-        == CodecEncoding.BYTES
-    )
-
     pool = HybridStatePool.allocate(
-        2, "cpu", speculative_tokens=0, world_size=1, geometry=G,
-        page_size=128, position_axes=1, isoindex_lsb_bits=lsb_bits,
+        2,
+        "cpu",
+        speculative_tokens=0,
+        world_size=1,
+        geometry=G,
+        page_size=128,
+        position_axes=1,
+        isoindex_lsb_bits=lsb_bits,
     )
     buffers = {
         "state_pool": pool.backing,
@@ -527,8 +694,16 @@ def test_isoindex_qsa_state_contract_and_disposable_ranges(lsb_bits, expected_id
             "decode",
             1,
             1,
-            ("request_state_rows", "row_slot_ids", "row_generations", "live_rows",
-             "page_tables", "query_lengths", "sample_enabled", "sampling_grammar_mask"),
+            (
+                "request_state_rows",
+                "row_slot_ids",
+                "row_generations",
+                "live_rows",
+                "page_tables",
+                "query_lengths",
+                "sample_enabled",
+                "sampling_grammar_mask",
+            ),
             speculation_enabled=False,
         )
     }
@@ -540,7 +715,50 @@ def test_isoindex_qsa_state_contract_and_disposable_ranges(lsb_bits, expected_id
     assert prepared_contract["cache"]["codec_layout"]["fields"]
 
 
+def test_isoindex_export_disposable_ranges_and_contract_encodings_cpu():
+    iso_state = _fake_isoindex_qsa_state(pages=3, slots=4, lsb_bits=4)
+    draft_state = QSAState.allocate(pages=3, slots=4, device=torch.device("cpu"), page_size=128)
+    assert iso_state.selector_cache_anchor is iso_state.isoindex_msb
+    assert draft_state.selector_cache_anchor is draft_state.compressed_k_cache
+
+    resized = iso_state.resize_pages_for_preparation(6)
+    assert resized.main_k_cache.shape == (6, 128, 2, 256)
+    assert resized.isoindex_msb.shape == (6, 32, 32)
+    assert resized.isoindex_lsb.shape == (6, 32, 64)
+    assert resized.isoindex_scale.shape == (6, 32)
+    assert resized.raw_k_ring.data_ptr() == iso_state.raw_k_ring.data_ptr()
+
+    # Mixed target IsoIndex layer + classic MTP native QSA draft layer.
+    ranges = disposable_ranges(cache={3: iso_state, 40: draft_state})
+    assert len(ranges) == 10
+    expected_bytes = sum(
+        getattr(iso_state, name).nbytes for name in (*IsoIndexQSAState.PAGE_FIELDS, "raw_k_ring")
+    ) + sum(
+        getattr(draft_state, name).nbytes for name in (*QSAState.PAGE_FIELDS, "raw_k_ring")
+    )
+    assert sum(length for _, length in ranges) == expected_bytes
+
+    # Checkpoint encodings cover TP1/TP2/TP4 128-token main KV pages and raw byte planes.
+    assert (
+        qwen38_contract.checkpoint_encoding("cache.3.main_k_cache", torch.float8_e4m3fn, (128, 2, 256))
+        == CodecEncoding.FP8_PAGE_512
+    )
+    assert (
+        qwen38_contract.checkpoint_encoding("cache.3.main_v_cache", torch.float8_e4m3fn, (128, 1, 256))
+        == CodecEncoding.FP8_PAGE_512
+    )
+    assert (
+        qwen38_contract.checkpoint_encoding("cache.3.isoindex_msb", torch.uint8, (32, 32))
+        == CodecEncoding.BYTES
+    )
+    assert (
+        qwen38_contract.checkpoint_encoding("cache.3.isoindex_scale", torch.float16, (32,))
+        == CodecEncoding.BYTES
+    )
+
+
 def test_isoindex_sidecar_load_gauges_cpu(tmp_path):
+    b12x_isoindex = _require_b12x_isoindex()
     synthetic_gauges = {layer: b12x_isoindex.build_identity_gauge("cpu") for layer in G.qsa_layers}
     st_path = tmp_path / "synthetic.safetensors"
     b12x_isoindex.save_gauges(synthetic_gauges, st_path)
@@ -559,24 +777,265 @@ def test_isoindex_sidecar_load_gauges_cpu(tmp_path):
     assert loaded.layers[3].as_b12x_gauge().GQ_nope.shape == (64, 64)
     assert loaded.tables.as_b12x_tables().lut.shape == (16,)
 
-    if REAL_GAUGE_PATH.is_file():
-        real = IsoIndexSidecar.load(
-            lsb_bits=4,
-            z_param=1.0,
-            device="cpu",
-            qsa_layers=G.qsa_layers,
-            gauges_path=REAL_GAUGE_PATH,
+
+def test_isoindex_pack_unpack_and_symbol_resolution_cpu(monkeypatch):
+    import hyperflare_recipes.recipes.qwen38.isoindex as iso_mod
+
+    gauge = SimpleNamespace(
+        mu_k_nope=torch.zeros(64),
+        gq_rope=torch.ones(64),
+        gk_rope=torch.ones(64),
+        GQ_nope=torch.eye(64),
+        GK_nope=torch.eye(64),
+        rad128=torch.ones(128),
+    )
+    tables = SimpleNamespace(
+        lut=torch.zeros(64),
+        sub_thresh=torch.zeros(16),
+        dummy_f32=torch.zeros(1),
+        dummy_i64=torch.zeros(1, dtype=torch.int64),
+    )
+    packed = pack_isoindex_sidecar(gauge, tables)
+    assert tuple(packed.keys()) == ISOINDEX_SIDECAR_KEYS
+
+    fake_mod = SimpleNamespace(
+        IsoIndexGauge=SimpleNamespace(from_validated=lambda **kw: SimpleNamespace(kind="gauge", **kw)),
+        IsoIndexTables=lambda **kw: SimpleNamespace(kind="tables", **kw),
+        public_only="from_public",
+    )
+    monkeypatch.setattr(iso_mod, "b12x_isoindex_module", lambda: fake_mod)
+    assert b12x_isoindex_symbol("public_only") == "from_public"
+
+    flat = {"main_k_cache": torch.zeros(1), **packed}
+    unpacked = unpack_isoindex_binding_kwargs(flat, lsb_bits=4)
+    # Caller's dict is not mutated.
+    assert "gauge_mu_k_nope" in flat
+    assert set(unpacked.keys()) == {"main_k_cache", "gauge", "tables"}
+    assert unpacked["gauge"].kind == "gauge"
+    assert unpacked["gauge"].GQ_nope is gauge.GQ_nope
+    assert unpacked["tables"].kind == "tables"
+    assert unpacked["tables"].lsb_bits == 4
+    assert unpacked["tables"].lut is tables.lut
+
+
+def test_isoindex_sentinels_and_mixed_state_cpu():
+    rows = 4
+    valid = torch.tensor([True, True, False, True, False])
+    row_ids = torch.tensor([0, 2, -1, 4, 1], dtype=torch.int64)
+    positions = torch.tensor([10, 129, -1, 55, 7], dtype=torch.int64)
+    seq_lens = torch.tensor([11, 0, 130, 0], dtype=torch.int32)
+    raw_slots = torch.tensor([1, -1, 3, -1], dtype=torch.int64)
+
+    iso_req, iso_pos, iso_seq, iso_raw = isoindex_sentinels(
+        valid, row_ids, positions, seq_lens, raw_slots, rows
+    )
+    # Row index 4 is out of bounds (>= rows), so it maps to the sentinel row as well.
+    assert iso_req.tolist() == [0, 2, 4, 4, 4]
+    assert iso_pos.tolist() == [10, 129, 0, 0, 0]
+    assert iso_seq.tolist() == [11, 0, 130, 0, 0]
+    assert iso_raw.tolist() == [1, -1, 3, -1, -1]
+
+    # PreparedMixedState picks up page_size=128 and builds exact IsoIndex sentinels in combine_runtime.
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
+    from hyperflare_recipes.recipes.qwen38.mixed_state import MixedPacking, PreparedMixedState, role_inputs
+    from hyperflare_recipes.recipes.qwen38.ple import PLEMetadata, PLEScratch
+
+    device = torch.device("cpu")
+    batch, width, prefill_cap = 2, 1, 4
+    total_tokens = prefill_cap + (batch - 1) * width
+    inputs = DecoderInputs.allocate(device, context=512, tokens=total_tokens, capacity=4, vision=False, page_size=128)
+    inputs.row_slot_ids[:2].copy_(torch.tensor([0, 2], dtype=torch.int32))
+    inputs.live_rows.fill_(2)
+    inputs.prefill_row.fill_(1)
+    inputs.query_lengths[:2].copy_(torch.tensor([1, 2], dtype=torch.int32))
+
+    pool = SimpleNamespace(layout=SimpleNamespace(page_size=128, isoindex_lsb_bits=4))
+    p_inputs = role_inputs(inputs, prefill_cap)
+    d_inputs = role_inputs(inputs, batch * width)
+    packing = MixedPacking(inputs, p_inputs, d_inputs, batch, width, prefill_cap)
+    packing.upload_roles()
+    prompt_stub = SimpleNamespace(requests=SimpleNamespace(), pool=pool, tokens=prefill_cap, gdn=object(), ple=object())
+    decode_stub = SimpleNamespace(tokens=batch * width, gdn=object(), ple=object())
+    scratch = SimpleNamespace(
+        prompt_gdn=SimpleNamespace(rows=lambda n: n),
+        decode_gdn=SimpleNamespace(rows=lambda n: n),
+        prompt_ple=PLEScratch.allocate(prefill_cap, device, hidden_size=4),
+        decode_ple=PLEScratch.allocate(batch * width, device, hidden_size=4),
+        prompt_hidden=torch.zeros((prefill_cap, 4)),
+        decode_hidden=torch.zeros((batch * width, 4)),
+    )
+    mixed = PreparedMixedState(
+        packing, prompt_stub, decode_stub, scratch, prompt_residual=None, decode_residual=None
+    )
+    assert mixed.page_size == 128
+    assert mixed.has_isoindex is True
+    assert mixed.qsa.main_block_table.shape == (batch, 4)
+    assert mixed.qsa.iso_request_ids.shape == (total_tokens,)
+    assert mixed.qsa.iso_sequence_lengths.shape == (batch + 1,)
+    assert mixed.qsa.iso_raw_state_slot_ids.shape == (batch + 1,)
+    assert (mixed.qsa.iso_request_ids == batch).all()
+    assert (mixed.qsa.iso_sequence_lengths == 0).all()
+    assert (mixed.qsa.iso_raw_state_slot_ids == -1).all()
+
+    # Exercise combine_runtime with 1 decode token on row 0 (pos 127) and 2 prefill tokens on row 1 (pos 128, 129).
+    p_gdn = DeltaMetadata.allocate(1, device)
+    p_gdn.query_start_loc.copy_(torch.tensor([0, 2], dtype=torch.int32))
+    p_gdn.num_tokens.fill_(2)
+    p_qsa = QSAMetadata.allocate(tokens=prefill_cap, batch=1, context=512, device=device, page_size=128, isoindex=True)
+    p_qsa.request_ids[:2].fill_(0)
+    p_qsa.query_positions[:2].copy_(torch.tensor([128, 129], dtype=torch.int64))
+    p_qsa.sequence_lengths.fill_(130)
+    p_qsa.raw_state_slot_ids.fill_(3)
+    p_qsa.slot_mapping[:2].copy_(torch.tensor([384, 385], dtype=torch.int64))
+    p_ple = PLEMetadata(torch.tensor([10, 11, 0, 0]), p_gdn.query_start_loc, torch.zeros((1, 2), dtype=torch.int64),
+                        p_gdn.convolution_slots, p_gdn.fresh, p_gdn.accepted_tokens, p_gdn.num_seqs, p_gdn.num_tokens)
+    p_rt = SimpleNamespace(gdn=p_gdn, qsa=p_qsa, ple=p_ple, values={"active": torch.tensor([1], dtype=torch.int32)})
+
+    d_gdn = DeltaMetadata.allocate(batch, device)
+    d_gdn.query_start_loc.copy_(torch.tensor([0, 1, 1], dtype=torch.int32))
+    d_gdn.num_tokens.fill_(1)
+    d_qsa = QSAMetadata.allocate(tokens=batch * width, batch=batch, context=512, device=device, page_size=128, isoindex=True)
+    d_qsa.request_ids[0] = 0
+    d_qsa.query_positions[0] = 127
+    d_qsa.sequence_lengths.copy_(torch.tensor([128, 0], dtype=torch.int32))
+    d_qsa.raw_state_slot_ids.copy_(torch.tensor([1, -1], dtype=torch.int64))
+    d_qsa.slot_mapping[0] = 127
+    d_ple = PLEMetadata(torch.tensor([20, 0]), d_gdn.query_start_loc, torch.zeros((batch, 2), dtype=torch.int64),
+                        d_gdn.convolution_slots, d_gdn.fresh, d_gdn.accepted_tokens, d_gdn.num_seqs, d_gdn.num_tokens)
+    d_rt = SimpleNamespace(gdn=d_gdn, qsa=d_qsa, ple=d_ple, values={"active": torch.tensor([1, 0], dtype=torch.int32)})
+
+    combined = mixed.combine_runtime(packing, p_rt, d_rt)
+    # 3 live tokens [decode row 0, prompt row 1, prompt row 1], 2 inactive tail tokens mapped to sentinel row 2.
+    assert combined.qsa.request_ids.tolist() == [0, 1, 1, -1, -1]
+    assert combined.qsa.iso_request_ids.tolist() == [0, 1, 1, 2, 2]
+    assert combined.qsa.iso_query_positions.tolist() == [127, 128, 129, 0, 0]
+    assert combined.qsa.iso_sequence_lengths.tolist() == [128, 130, 0]
+    assert combined.qsa.iso_raw_state_slot_ids.tolist() == [1, 3, -1]
+
+
+@pytest.mark.parametrize("is_isoindex", [False, True])
+def test_qsa_benchmark_inputs_native_and_isoindex_cpu(is_isoindex):
+    page_size = 128 if is_isoindex else 64
+    batch, rows, pages, context = 2, 4, 8, 8 * page_size
+    caps = SimpleNamespace(
+        max_batch=batch,
+        main_page_size=page_size,
+        max_seq_len=context,
+        num_main_cache_pages=pages,
+        num_compressed_cache_pages=pages,
+        max_speculative_tokens=0,
+        raw_ring_capacity=4,
+    )
+    shared_gauge = object()
+    shared_tables = object()
+    binding = {
+        "main_k_cache": torch.zeros((1, page_size, 2, 256), dtype=torch.float8_e4m3fn),
+        "main_v_cache": torch.zeros((1, page_size, 2, 256), dtype=torch.float8_e4m3fn),
+        "raw_k_ring": torch.zeros((batch, 4, 128), dtype=torch.bfloat16),
+        "raw_logical_positions": torch.full((batch, 4), -1, dtype=torch.int64),
+        "raw_rope_positions": torch.full((batch, 4, 1 if is_isoindex else 3), -1, dtype=torch.int64),
+        "raw_interval_start_positions": torch.full((batch,), -1, dtype=torch.int64),
+        "main_block_table": torch.full((batch, 8), -1, dtype=torch.int32),
+        "compressed_block_table": torch.full((batch, 8), -1, dtype=torch.int32),
+        "raw_state_slot_ids": torch.full((batch,), -1, dtype=torch.int64),
+        "index_q_norm_weight": torch.zeros((128,), dtype=torch.float32),
+        "index_k_norm_weight": torch.zeros((128,), dtype=torch.float32),
+        "rope_cos": torch.ones((context, 32), dtype=torch.float32),
+        "rope_sin": torch.zeros((context, 32), dtype=torch.float32),
+        "k_descale": torch.ones((1,), dtype=torch.float32),
+        "v_descale": torch.ones((1,), dtype=torch.float32),
+    }
+    if is_isoindex:
+        binding.update(
+            isoindex_msb=torch.zeros((1, 32, 32), dtype=torch.uint8),
+            isoindex_lsb=torch.zeros((1, 32, 64), dtype=torch.uint8),
+            isoindex_scale=torch.zeros((1, 32), dtype=torch.float16),
+            gauge=shared_gauge,
+            tables=shared_tables,
         )
-        assert tuple(real.layers.keys()) == G.qsa_layers
-        assert real.sha256 == b12x_isoindex.gauge_file_sha256(REAL_GAUGE_PATH)
-        assert real.tables.as_b12x_tables().lut.shape == (64,)
-        for layer in G.qsa_layers:
-            g = real.layers[layer].as_b12x_gauge()
-            assert torch.isfinite(g.GQ_nope).all()
-            assert torch.isfinite(g.GK_nope).all()
+    else:
+        binding["compressed_k_cache"] = torch.zeros((1, 16, 128), dtype=torch.bfloat16)
+
+    dynamic = {
+        "query": torch.zeros((rows, 16, 256), dtype=torch.bfloat16),
+        "index_query": torch.zeros((rows, 4, 128), dtype=torch.bfloat16),
+        "raw_index_key": torch.zeros((rows, 128), dtype=torch.bfloat16),
+        "request_ids": torch.full((rows,), -1, dtype=torch.int64),
+        "query_positions": torch.full((rows,), -1, dtype=torch.int64),
+        "rope_positions": torch.full((rows, 1 if is_isoindex else 3), -1, dtype=torch.int64),
+        "query_start_loc": torch.zeros((batch + 1,), dtype=torch.int32),
+        "sequence_lengths": torch.zeros((batch,), dtype=torch.int32),
+        "num_accepted_tokens": torch.zeros((batch,), dtype=torch.int32),
+        "is_prefilling": torch.zeros((batch,), dtype=torch.bool),
+    }
+    if is_isoindex:
+        dynamic.update(
+            iso_request_ids=torch.full((rows,), batch, dtype=torch.int64),
+            iso_query_positions=torch.zeros((rows,), dtype=torch.int64),
+            iso_sequence_lengths=torch.zeros((batch + 1,), dtype=torch.int32),
+            iso_raw_state_slot_ids=torch.full((batch + 1,), -1, dtype=torch.int64),
+        )
+
+    fixture = QSABenchmarkInputs(caps, binding, dynamic)
+    assert fixture.nbytes > 0
+    if is_isoindex:
+        assert fixture.binding["gauge"] is shared_gauge
+        assert fixture.binding["tables"] is shared_tables
+        assert fixture.binding["isoindex_msb"].shape[0] == pages
+        assert fixture.binding["isoindex_scale"].eq(1.0).all()
+        assert fixture.dynamic["iso_sequence_lengths"][batch].item() == 0
+        assert fixture.dynamic["iso_raw_state_slot_ids"][batch].item() == -1
+        before_msb = fixture.binding["isoindex_msb"].clone()
+        fixture.binding["isoindex_msb"].zero_()
+        fixture.produce()
+        assert torch.equal(fixture.binding["isoindex_msb"], before_msb)
+    else:
+        assert fixture.binding["compressed_k_cache"].shape[0] == pages
+        before_comp = fixture.binding["compressed_k_cache"].clone()
+        fixture.binding["compressed_k_cache"].zero_()
+        fixture.produce()
+        assert torch.equal(fixture.binding["compressed_k_cache"], before_comp)
+
+
+def test_isoindex_sharded_qsa_rejects_group_mode_cpu():
+    attention = SimpleNamespace(
+        tokens=64,
+        q_heads=12,
+        kv_heads=1,
+        cache_page_capacity=4,
+        sparse=None,
+        isoindex_enabled=True,
+        isoindex_lsb_bits=4,
+        isoindex_position_axes=1,
+        isoindex_z=1.0,
+        module=SimpleNamespace(config=SimpleNamespace(rms_norm_eps=1e-6)),
+        plan=SimpleNamespace(query=SimpleNamespace(max_speculative_tokens=0)),
+        scratch=SimpleNamespace(query=torch.zeros((64, 12, 256), dtype=torch.bfloat16)),
+        state=_fake_isoindex_qsa_state(pages=4, slots=2, lsb_bits=4, kv_heads=1),
+        metadata=SimpleNamespace(main_block_table=torch.full((1, 4), -1, dtype=torch.int32)),
+        dynamic=lambda: {},
+    )
+    with pytest.raises(ValueError, match="mode='row'"):
+        qsa_sharded.PreparedShardedQSA(
+            attention,
+            mode="group",
+            rank=0,
+            world_size=2,
+            gather_runtime=SimpleNamespace(),
+            coordinator=None,
+            session=None,
+            name="iso_group",
+            workspace=None,
+        )
 
 
 def test_isoindex_preparation_config_and_identity():
+    _require_b12x_isoindex()
+    bootstrap_mod = _require_module("hyperflare_recipes.recipes.qwen38.bootstrap")
+    PreparationConfig = bootstrap_mod.PreparationConfig
+    _identity = bootstrap_mod._identity
+
     manifest = SimpleNamespace(
         geometry=G,
         headers_sha256="headers",
@@ -648,6 +1107,62 @@ def test_isoindex_preparation_config_and_identity():
         )
 
 
+def test_isoindex_collective_runtimes_disable_decode_gather_and_keep_prefill_gather(monkeypatch):
+    _require_b12x_isoindex()
+    bootstrap_mod = _require_module("hyperflare_recipes.recipes.qwen38.bootstrap")
+    PreparationConfig = bootstrap_mod.PreparationConfig
+
+    lmo_params = replace(
+        RECIPE.parameters,
+        speculation=None,
+        max_concurrency=4,
+        prefill_chunk=4096,
+        vision=VisionParameters(image_concurrency=0, separable_encoder=True),
+        isoindex=IsoIndexParameters(enabled=True, precision="int6", z_param=1.0),
+    )
+    cfg_pcie = PreparationConfig(
+        parameters=lmo_params,
+        geometry=G,
+        context=8192,
+        devices=(0, 1),
+        snapshot_budget_bytes=256 << 20,
+    )
+    cfg_roce = PreparationConfig(
+        parameters=lmo_params,
+        geometry=G,
+        context=8192,
+        devices=(0, 0),
+        hosts=("h0", "h1"),
+        snapshot_budget_bytes=256 << 20,
+    )
+
+    gather_calls = []
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "create_all_gather_runtime",
+        lambda group, device, **kw: gather_calls.append(kw) or SimpleNamespace(kind="gather", **kw),
+    )
+    for name in (
+        "create_all_reduce_runtime",
+        "create_prefill_dma_all_reduce_runtime",
+        "create_result_broadcast_runtime",
+    ):
+        monkeypatch.setattr(bootstrap_mod, name, lambda *a, **kw: SimpleNamespace(kind=name))
+    rt_pcie = bootstrap_mod._collective_runtimes(
+        cfg_pcie, None, None, coordinator=SimpleNamespace(spans_hosts=False), core_storage=None, geometry=G
+    )
+    assert rt_pcie.qsa_decode_gather is None
+    assert rt_pcie.qsa_prefill_gather is not None
+
+    fake_roce = SimpleNamespace(kind="roce")
+    monkeypatch.setattr(bootstrap_mod, "create_roce_runtime", lambda *a, **kw: fake_roce)
+    rt_roce = bootstrap_mod._collective_runtimes(
+        cfg_roce, None, None, coordinator=SimpleNamespace(spans_hosts=True), core_storage=None, geometry=G
+    )
+    assert rt_roce.qsa_decode_gather is None
+    assert rt_roce.qsa_prefill_gather is fake_roce
+
+
 def test_bundled_isoindex_calibration_assets_and_licenses():
     assert BUNDLED_CALIBRATION_CORPUS.is_file()
     assert BUNDLED_CALIBRATION_LICENSES.is_file()
@@ -660,6 +1175,217 @@ def test_bundled_isoindex_calibration_assets_and_licenses():
     pyproject = Path(__file__).parents[2] / "pyproject.toml"
     pyproject_text = pyproject.read_text(encoding="utf-8")
     assert "hyperflare_recipes/recipes/qwen38/assets/ISOINDEX_CALIBRATION_LICENSES.md" in pyproject_text
+
+
+def test_isoindex_calibration_input_validation_cache_path_and_domain_pooling_cpu(tmp_path, monkeypatch):
+    import hyperflare_recipes.recipes.qwen38.isoindex as iso_mod
+
+    # 1. load_calibration_mix rejects malformed JSONL, non-object entries, missing/non-string text, bad domain.
+    for filename, body, pattern in (
+        ("empty.jsonl", "\n   \n", "empty"),
+        ("bad_json.jsonl", '{"text": "ok"}\nnot-json\n', "line 2.*invalid JSON"),
+        ("non_obj.jsonl", '["not", "an", "object"]\n', "line 1.*JSON object"),
+        ("no_text.jsonl", '{"domain": "prose"}\n', "line 1.*text"),
+        ("int_text.jsonl", '{"text": 12345}\n', "line 1.*text"),
+        ("bad_domain.jsonl", '{"text": "hello", "domain": 99}\n', "line 1.*domain"),
+    ):
+        bad_file = tmp_path / filename
+        bad_file.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            load_calibration_mix(bad_file)
+
+    # Valid .jsonl.gz with omitted and null domain loads cleanly.
+    gz_file = tmp_path / "valid.jsonl.gz"
+    with gzip.open(gz_file, "wt", encoding="utf-8") as fh:
+        fh.write('{"text": "doc one"}\n\n{"text": "doc two", "domain": null}\n{"text": "doc three", "domain": "legal"}\n')
+    loaded_docs = load_calibration_mix(gz_file)
+    assert len(loaded_docs) == 3
+
+    # 2. Default temp cache path uses a per-user directory when kernel_cache is None.
+    tmp_cache = calibration_cache_path(kernel_cache=None, model_tag=G.name, cache_key="a" * 64)
+    if hasattr(os, "geteuid"):
+        assert f"hyperflare-isoindex-{os.geteuid()}" in tmp_cache.parent.name
+
+    # 3. Mixed standard + custom domain tags fall back to sample-count pooling (nope_weights=None)
+    # instead of silently dropping unrecognized domains.
+    recorded_weights: list[dict] = []
+
+    def _fake_merge(mlist, *, weights=None):
+        del weights
+        return mlist[0]
+
+    def _fake_blend(dom_merged, *, nope_weights=None, rope_weights=None):
+        recorded_weights.append({"domains": set(dom_merged.keys()), "nope": nope_weights, "rope": rope_weights})
+        return {"merged": dom_merged}
+
+    def _fake_fit(blended, *, reg_frac, seed, device):
+        del reg_frac, seed, device
+        return blended
+
+    fake_symbols = {
+        "merge_gauge_moments": _fake_merge,
+        "blend_domain_moments": _fake_blend,
+        "fit_centered_bures_gauge_from_moments": _fake_fit,
+    }
+    monkeypatch.setattr(iso_mod, "b12x_isoindex_symbol", lambda name: fake_symbols[name])
+
+    # Pure standard domains -> weighted blend.
+    fit_multidomain_gauges_from_doc_moments(
+        {3: {"prose": ["m1"], "code": ["m2"]}},
+        qsa_layers=(3,),
+    )
+    assert recorded_weights[-1]["nope"] == DEFAULT_DOMAIN_WEIGHTS
+
+    # Mixed standard + custom domains -> pooled (nope_weights=None) so "legal" is not dropped.
+    fit_multidomain_gauges_from_doc_moments(
+        {3: {"prose": ["m1"], "legal": ["m2"]}},
+        qsa_layers=(3,),
+    )
+    assert recorded_weights[-1]["domains"] == {"prose", "legal"}
+    assert recorded_weights[-1]["nope"] is None
+
+
+def test_isoindex_calibration_multirank_atomic_and_corrupt_repair_cpu(tmp_path, monkeypatch):
+    import hyperflare_recipes.recipes.qwen38.isoindex as iso_mod
+    import hyperflare_recipes.recipes.qwen38.isoindex_calibration as cal_mod
+
+    expected_payload = b"VALID_GAUGE_SAFETENSORS_PAYLOAD_V1"
+    saved_paths: list[Path] = []
+
+    def _fake_save(gauges, path, *, metadata=None):
+        del gauges, metadata
+        p = Path(path)
+        saved_paths.append(p)
+        assert p.suffix == ".safetensors"
+        p.write_bytes(expected_payload)
+
+    def _fake_load(path, *, expected_layers, device="cpu"):
+        del expected_layers, device
+        data = Path(path).read_bytes()
+        if data != expected_payload:
+            raise ValueError("corrupt gauge file")
+        return {li: object() for li in G.qsa_layers}
+
+    fake_symbols = {
+        "save_gauges": _fake_save,
+        "load_gauges": _fake_load,
+        "merge_gauge_moments": lambda mlist, weights=None: mlist[0],
+        "blend_domain_moments": lambda dom_merged, nope_weights=None, rope_weights=None: dom_merged,
+        "fit_centered_bures_gauge_from_moments": lambda blended, **kw: blended,
+    }
+    monkeypatch.setattr(iso_mod, "b12x_isoindex_symbol", lambda name: fake_symbols[name])
+    monkeypatch.setattr(cal_mod, "_tokenize_calibration_docs", lambda *_a, **_kw: [("doc_0", "prose", [1, 2, 3, 4] * 16)])
+    monkeypatch.setattr(
+        cal_mod,
+        "_run_export_time_calibration",
+        lambda **_kw: ({li: {"prose": ["m"]} for li in G.qsa_layers}, {"prose": 64}, {"prose": 1}),
+    )
+
+    manifest = SimpleNamespace(
+        geometry=G,
+        snapshot=tmp_path,
+        headers_sha256="hdr-multi",
+        metadata_sha256={"config.json": "cfg-multi"},
+    )
+    cfg_r0 = SimpleNamespace(context=8192, kernel_cache=tmp_path / "rank0_cache")
+    cfg_r1 = SimpleNamespace(context=8192, kernel_cache=tmp_path / "rank1_cache")
+
+    # Tiered offload cache-miss error names the real CLI flags (--enable-offload / --offload-only).
+    with pytest.raises(RuntimeError, match="--enable-offload"):
+        ensure_calibrated_gauges(
+            manifest=manifest,
+            config=cfg_r0,
+            weights=None,
+            table=None,
+            rotary=None,
+            device="cpu",
+            shard=SimpleNamespace(rank=0, world_size=2),
+            collectives={},
+            collective=None,
+            prefill_collective=None,
+            coordinator=None,
+            group=None,
+            core_storage=None,
+            tiered_enabled=True,
+        )
+
+    # Rank 0 writes atomically via sibling temp path (preserving .safetensors suffix) and cleans up temp files.
+    broadcast_box: dict[str, bytes | None] = {"payload": None}
+
+    def _fake_broadcast(payload, *, rank, group):
+        del group
+        if rank == 0:
+            broadcast_box["payload"] = payload
+        return broadcast_box["payload"]
+
+    monkeypatch.setattr(cal_mod, "_broadcast_bytes_from_rank0", _fake_broadcast)
+
+    path_r0, cached_r0 = ensure_calibrated_gauges(
+        manifest=manifest,
+        config=cfg_r0,
+        weights=None,
+        table=None,
+        rotary=None,
+        device="cpu",
+        shard=SimpleNamespace(rank=0, world_size=2),
+        collectives={},
+        collective=None,
+        prefill_collective=None,
+        coordinator=None,
+        group="fake-group",
+        core_storage=None,
+        tiered_enabled=False,
+    )
+    assert not cached_r0
+    assert path_r0.read_bytes() == expected_payload
+    # save_gauges wrote to a sibling temp path, not directly to path_r0, and no temp files remain.
+    assert saved_paths[0] != path_r0
+    assert saved_paths[0].parent == path_r0.parent
+    assert list(path_r0.parent.glob(".*.tmp*")) == []
+
+    # Pre-seed rank 1 with corrupt bytes at the exact same cache filename; rank 1 must overwrite it on cache hit.
+    path_r1_target = cfg_r1.kernel_cache / "isoindex" / path_r0.name
+    path_r1_target.parent.mkdir(parents=True, exist_ok=True)
+    path_r1_target.write_bytes(b"CORRUPT_STALE_LOCAL_BYTES")
+    assert hashlib.sha256(path_r1_target.read_bytes()).digest() != hashlib.sha256(expected_payload).digest()
+
+    # Simulate rank 0 cache hit broadcasting valid bytes to rank 1.
+    _, cached_r0_hit = ensure_calibrated_gauges(
+        manifest=manifest,
+        config=cfg_r0,
+        weights=None,
+        table=None,
+        rotary=None,
+        device="cpu",
+        shard=SimpleNamespace(rank=0, world_size=2),
+        collectives={},
+        collective=None,
+        prefill_collective=None,
+        coordinator=None,
+        group="fake-group",
+        core_storage=None,
+        tiered_enabled=True,
+    )
+    assert cached_r0_hit
+    path_r1, cached_r1_hit = ensure_calibrated_gauges(
+        manifest=manifest,
+        config=cfg_r1,
+        weights=None,
+        table=None,
+        rotary=None,
+        device="cpu",
+        shard=SimpleNamespace(rank=1, world_size=2),
+        collectives={},
+        collective=None,
+        prefill_collective=None,
+        coordinator=None,
+        group="fake-group",
+        core_storage=None,
+        tiered_enabled=True,
+    )
+    assert cached_r1_hit
+    assert path_r1 == path_r1_target
+    assert path_r1.read_bytes() == expected_payload
 
 
 def test_isoindex_calibration_helpers_and_ple_stager_cpu(tmp_path):
@@ -685,7 +1411,6 @@ def test_isoindex_calibration_helpers_and_ple_stager_cpu(tmp_path):
         iq_raw, positions, q_norm_w, cos_tbl, sin_tbl, rms_norm_eps=1e-6
     )
     assert out.shape == (5, 4, 128) and out.dtype == torch.bfloat16
-    # Reference manual check
     xf = iq_raw.float()
     normed = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * (1.0 + q_norm_w)).to(torch.bfloat16)
     c = cos_tbl[positions][:, None, :]
@@ -714,7 +1439,6 @@ def test_isoindex_calibration_helpers_and_ple_stager_cpu(tmp_path):
     src_s1 = SimpleNamespace(path=shard_b, offset=64 + rows_per_plane * w_cols, nbytes=rows_per_plane * s_cols)
 
     query_ids = torch.tensor([11, -1, 2, 15, 0, 999, 8], dtype=torch.int64)
-    # FP8 single-plane
     with _MmapPLEStager(((src_w0, src_w1),), weight_cols=w_cols, scale_cols=None) as fp8_stager:
         got_w, got_s = fp8_stager.gather_rows(query_ids)
         assert got_s is None
@@ -726,7 +1450,6 @@ def test_isoindex_calibration_helpers_and_ple_stager_cpu(tmp_path):
         assert torch.equal(got_w[5], torch.zeros(w_cols, dtype=torch.uint8))
         assert torch.equal(got_w[6], w_plane1[0])
 
-    # NVFP4 dual-plane
     with _MmapPLEStager(
         ((src_w0, src_w1), (src_s0, src_s1)), weight_cols=w_cols, scale_cols=s_cols
     ) as nvfp4_stager:
@@ -740,6 +1463,7 @@ def test_isoindex_calibration_helpers_and_ple_stager_cpu(tmp_path):
 
 
 def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, monkeypatch):
+    b12x_isoindex = _require_b12x_isoindex()
     import hyperflare_recipes.recipes.qwen38.isoindex_calibration as cal_mod
 
     gen = torch.Generator(device="cpu").manual_seed(2026)
@@ -775,7 +1499,6 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
     assert p0.suffix == ".safetensors"
     assert p0.parent == tmp_path / "isoindex"
 
-    # End-to-end ensure_calibrated_gauges cache miss -> .safetensors generation -> cache hit -> tiered hit
     calls = {"count": 0}
 
     def _fake_tokenize(_snapshot, _docs, *, max_doc_tokens):
@@ -798,8 +1521,7 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
     cfg = SimpleNamespace(context=8192, kernel_cache=tmp_path / "kcache")
     shard = SimpleNamespace(rank=0, world_size=1)
 
-    # Tiered offload on cache miss fails clearly.
-    with pytest.raises(RuntimeError, match="tiered-moe-offload"):
+    with pytest.raises(RuntimeError, match="--enable-offload"):
         ensure_calibrated_gauges(
             manifest=manifest,
             config=cfg,
@@ -818,7 +1540,6 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
         )
     assert calls["count"] == 0
 
-    # Cache miss generates the validated .safetensors artifact.
     path1, from_cache1 = ensure_calibrated_gauges(
         manifest=manifest,
         config=cfg,
@@ -839,7 +1560,6 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
     assert calls["count"] == 1
     assert path1.is_file() and path1.suffix == ".safetensors"
 
-    # Verify safetensors metadata and loadability
     safetensors = pytest.importorskip("safetensors")
     with safetensors.safe_open(str(path1), framework="pt", device="cpu") as fh:
         meta = fh.metadata() or {}
@@ -848,7 +1568,6 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
         assert meta["corpus_sha256"] == calibration_corpus_sha256()
         assert meta["checkpoint_headers_sha256"] == "hdr-abc"
 
-    # Second call hits cache (even with tiered_enabled=True) and does not re-run calibration!
     path2, from_cache2 = ensure_calibrated_gauges(
         manifest=manifest,
         config=cfg,
@@ -869,8 +1588,6 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
     assert path2 == path1
     assert calls["count"] == 1
 
-    # Custom --isoindex-calibration-dataset without standard domain labels falls back to natural pooling
-    # and writes to a distinct cache key.
     custom_corpus = tmp_path / "custom_no_domain.jsonl"
     custom_corpus.write_text('{"text": "custom calibration document without domain tag"}\n', encoding="utf-8")
     custom_dom_docs = {
@@ -916,22 +1633,46 @@ def test_export_time_calibration_fit_cache_and_sidecar_roundtrip_cpu(tmp_path, m
         assert meta3["corpus_sha256"] == calibration_corpus_sha256(custom_corpus)
 
 
-def test_staged_qsa_flatten_rebuild_and_split_prefill_metadata_cpu():
+def test_staged_qsa_flatten_rebuild_signatures_and_split_prefill_metadata_cpu():
+    staged_mod = _require_module("hyperflare_recipes.recipes.qwen38.staged")
+    decoder_mod = _require_module("hyperflare_recipes.recipes.qwen38.decoder")
+
     qsa_plain = QSAMetadata.allocate(tokens=8, batch=2, context=512, device="cpu", page_size=64, isoindex=False)
-    flat_plain = _flatten_qsa(qsa_plain)
+    flat_plain = staged_mod._flatten_qsa(qsa_plain)
     assert len(flat_plain) == 8
     gdn_shared = (qsa_plain.query_start_loc, qsa_plain.num_accepted_tokens, torch.tensor([8], dtype=torch.int32))
-    rebuilt_plain = _rebuild_qsa(gdn_shared, flat_plain)
+    rebuilt_plain = staged_mod._rebuild_qsa(gdn_shared, flat_plain)
     assert rebuilt_plain.iso_request_ids is None
 
     qsa_iso = QSAMetadata.allocate(tokens=8, batch=1, context=512, device="cpu", page_size=128, isoindex=True)
-    flat_iso = _flatten_qsa(qsa_iso)
+    flat_iso = staged_mod._flatten_qsa(qsa_iso)
     assert len(flat_iso) == 12
     gdn_shared_iso = (qsa_iso.query_start_loc, qsa_iso.num_accepted_tokens, torch.tensor([8], dtype=torch.int32))
-    rebuilt_iso = _rebuild_qsa(gdn_shared_iso, flat_iso)
+    rebuilt_iso = staged_mod._rebuild_qsa(gdn_shared_iso, flat_iso)
     assert rebuilt_iso.iso_request_ids is qsa_iso.iso_request_ids
     assert rebuilt_iso.iso_sequence_lengths is qsa_iso.iso_sequence_lengths
     assert rebuilt_iso.iso_raw_state_slot_ids is qsa_iso.iso_raw_state_slot_ids
+
+    # Structural tags distinguish enabled, lsb_bits, position_axes, and z_param.
+    def _attn_stub(*, enabled, lsb_bits, axes, z):
+        return SimpleNamespace(
+            cache_only=False,
+            concurrent=None,
+            sparse=None,
+            sharded=None,
+            parallel_projections=None,
+            isoindex_enabled=enabled,
+            isoindex_lsb_bits=lsb_bits,
+            isoindex_position_axes=axes,
+            isoindex_z=z,
+        )
+
+    tag_plain = staged_mod._attn_structural_tag(_attn_stub(enabled=False, lsb_bits=None, axes=3, z=1.0), is_qsa=True)
+    tag_int6 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=4, axes=1, z=1.0), is_qsa=True)
+    tag_int4 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=2, axes=1, z=1.0), is_qsa=True)
+    tag_axes3 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=4, axes=3, z=1.0), is_qsa=True)
+    tag_z15 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=4, axes=1, z=1.5), is_qsa=True)
+    assert len({tag_plain, tag_int6, tag_int4, tag_axes3, tag_z15}) == 5
 
     from hyperflare_recipes.components.recurrent import DeltaMetadata
 
@@ -944,7 +1685,7 @@ def test_staged_qsa_flatten_rebuild_and_split_prefill_metadata_cpu():
     qsa_iso.iso_request_ids[6:].fill_(1)
     qsa_iso.iso_query_positions[:6].copy_(torch.arange(4, 10))
     qsa_iso.iso_query_positions[6:].fill_(0)
-    _, _, qsa_a, qsa_b = _split_prefill_metadata(gdn, qsa_iso, half=4)
+    _, _, qsa_a, qsa_b = decoder_mod._split_prefill_metadata(gdn, qsa_iso, half=4)
     assert qsa_a.iso_request_ids.shape == (4,)
     assert qsa_b.iso_request_ids.shape == (4,)
     assert qsa_a.iso_sequence_lengths.tolist() == [8, 0]

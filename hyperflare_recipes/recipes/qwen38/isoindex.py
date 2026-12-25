@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -35,6 +35,116 @@ ISOINDEX_PRECISIONS = ("int6", "int4")
 _PRECISION_TO_MODE = {"int6": "2+4b", "int4": "2+2b"}
 # Ten QSA layers x (~33.25 KiB gauge tensors) + ~1 KiB shared lookup tables.
 _ESTIMATED_GAUGE_WEIGHT_BYTES = 10 * 34_048 + 1024
+ISOINDEX_GAUGE_KEYS = (
+    "gauge_mu_k_nope",
+    "gauge_gq_rope",
+    "gauge_gk_rope",
+    "gauge_GQ_nope",
+    "gauge_GK_nope",
+    "gauge_rad128",
+)
+ISOINDEX_TABLE_KEYS = (
+    "tables_lut",
+    "tables_sub_thresh",
+    "tables_dummy_f32",
+    "tables_dummy_i64",
+)
+ISOINDEX_SIDECAR_KEYS = (*ISOINDEX_GAUGE_KEYS, *ISOINDEX_TABLE_KEYS)
+
+
+def b12x_isoindex_module():
+    """Import and return ``b12x.attention.isoindex`` lazily so non-IsoIndex paths stay decoupled."""
+    from b12x.attention import isoindex as module
+
+    return module
+
+
+def b12x_isoindex_symbol(name: str):
+    """Resolve an IsoIndex symbol from the public b12x module, falling back to ``_gauges``."""
+    module = b12x_isoindex_module()
+    value = getattr(module, name, None)
+    if value is not None:
+        return value
+    from b12x.attention.isoindex import _gauges
+
+    return getattr(_gauges, name)
+
+
+def pack_isoindex_sidecar(gauge, tables) -> dict[str, torch.Tensor]:
+    """Flatten persistent gauge and codec table containers into named tensor operands."""
+    return {
+        "gauge_mu_k_nope": gauge.mu_k_nope,
+        "gauge_gq_rope": gauge.gq_rope,
+        "gauge_gk_rope": gauge.gk_rope,
+        "gauge_GQ_nope": gauge.GQ_nope,
+        "gauge_GK_nope": gauge.GK_nope,
+        "gauge_rad128": gauge.rad128,
+        "tables_lut": tables.lut,
+        "tables_sub_thresh": tables.sub_thresh,
+        "tables_dummy_f32": tables.dummy_f32,
+        "tables_dummy_i64": tables.dummy_i64,
+    }
+
+
+def unpack_isoindex_binding_kwargs(flat: Mapping[str, Any], lsb_bits: int) -> dict[str, Any]:
+    """Reassemble validated IsoIndexGauge and IsoIndexTables from flat tensor operands."""
+    module = b12x_isoindex_module()
+    gauge_cls = b12x_isoindex_symbol("IsoIndexGauge")
+    out = dict(flat)
+    out["gauge"] = gauge_cls.from_validated(
+        mu_k_nope=out.pop("gauge_mu_k_nope"),
+        gq_rope=out.pop("gauge_gq_rope"),
+        gk_rope=out.pop("gauge_gk_rope"),
+        GQ_nope=out.pop("gauge_GQ_nope"),
+        GK_nope=out.pop("gauge_GK_nope"),
+        rad128=out.pop("gauge_rad128"),
+    )
+    out["tables"] = module.IsoIndexTables(
+        lsb_bits=lsb_bits,
+        lut=out.pop("tables_lut"),
+        sub_thresh=out.pop("tables_sub_thresh"),
+        dummy_f32=out.pop("tables_dummy_f32"),
+        dummy_i64=out.pop("tables_dummy_i64"),
+    )
+    return out
+
+
+def bind_qsa_plan(plan, *, scratch, kwargs: Mapping[str, Any], isoindex_lsb_bits: int | None = None, **extra):
+    """Bind a QSA or IsoIndex execution plan from flat tensor operands."""
+    if isoindex_lsb_bits is not None:
+        module = b12x_isoindex_module()
+        return module.bind(
+            plan,
+            scratch=scratch,
+            **unpack_isoindex_binding_kwargs(kwargs, isoindex_lsb_bits),
+            **extra,
+        )
+    from b12x.attention import qsa
+
+    return qsa.bind(plan, scratch=scratch, **kwargs, **extra)
+
+
+def isoindex_sentinels(
+    valid: torch.Tensor,
+    row_ids: torch.Tensor,
+    positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    raw_state_slot_ids: torch.Tensor,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build padded IsoIndex sentinel metadata tensors mapping inactive tokens to row ``rows``."""
+    import torch
+
+    iso_valid = valid & (row_ids >= 0) & (row_ids < rows)
+    iso_req = torch.where(iso_valid, row_ids, rows)
+    iso_pos = torch.where(iso_valid, positions, 0)
+    iso_seq = torch.cat(
+        (sequence_lengths, torch.zeros((1,), dtype=torch.int32, device=sequence_lengths.device))
+    )
+    iso_raw = torch.cat(
+        (raw_state_slot_ids, torch.full((1,), -1, dtype=torch.int64, device=raw_state_slot_ids.device))
+    )
+    return iso_req, iso_pos, iso_seq, iso_raw
 
 
 def mode_for_precision(precision: str) -> str:
@@ -87,6 +197,65 @@ def isoindex_total_page_bytes(
     return target_bytes + draft_main_kv_bytes + draft_compressed_bytes
 
 
+def isoindex_state_row_delta(
+    *,
+    world_size: int,
+    lsb_bits: int,
+    speculative_tokens: int,
+    position_axes: int,
+    include_classic_mtp_draft: bool = False,
+    geometry: QwenGeometry = QWEN4_35B_GEOMETRY,
+) -> int:
+    """Exact continuation-row byte delta from 64-token QSA to 128-token IsoIndex.
+
+    Every ``StateLayout`` region is 256-byte aligned and ``row_bytes`` is
+    256-byte rounded, so comparing only the target QSA (and optional classic
+    MTP draft QSA) region specs gives the exact row-size difference across
+    plain, MTP, DFlash2, and Tether layouts.
+    """
+    from ignition.components.state import StateLayout
+
+    from .state import _draft_qsa_state_specs, _target_qsa_state_specs
+
+    base_specs = _target_qsa_state_specs(
+        geometry,
+        world_size=world_size,
+        speculative_tokens=speculative_tokens,
+        page_size=64,
+        position_axes=3,
+        isoindex_lsb_bits=None,
+    )
+    iso_specs = _target_qsa_state_specs(
+        geometry,
+        world_size=world_size,
+        speculative_tokens=speculative_tokens,
+        page_size=ISOINDEX_PAGE_TOKENS,
+        position_axes=position_axes,
+        isoindex_lsb_bits=lsb_bits,
+    )
+    if include_classic_mtp_draft and speculative_tokens > 0:
+        base_specs.extend(
+            _draft_qsa_state_specs(
+                geometry,
+                world_size=world_size,
+                speculative_tokens=speculative_tokens,
+                page_size=64,
+            )
+        )
+        iso_specs.extend(
+            _draft_qsa_state_specs(
+                geometry,
+                world_size=world_size,
+                speculative_tokens=speculative_tokens,
+                page_size=ISOINDEX_PAGE_TOKENS,
+            )
+        )
+    return (
+        StateLayout.from_specs(iso_specs).row_bytes
+        - StateLayout.from_specs(base_specs).row_bytes
+    )
+
+
 @dataclass(frozen=True)
 class IsoIndexParameters(ParameterGroup):
     """CLI parameters and planning adjustments for Qwen4-35B-A3B IsoIndex.
@@ -107,18 +276,18 @@ class IsoIndexParameters(ParameterGroup):
     widens the interval, refining more survivors for higher recall at modest
     Pass-2 bandwidth cost.
 
-    Paper presets (mapped to orthogonal CLI flags):
+    Standard operating points mapped to orthogonal CLI flags:
 
     ==========  =========  ========  =====  ==============  ========================================
-    Preset      Precision  Layout    z      10-layer B/tok  CLI invocation
+    Profile     Precision  Layout    z      10-layer B/tok  CLI invocation
     ==========  =========  ========  =====  ==============  ========================================
     IsoBal      int6       2+4b      1.0    245.0           --isoindex
     IsoAcc      int6       2+4b      1.5    245.0           --isoindex --isoindex-z 1.5
     IsoFast     int4       2+2b      1.0    165.0           --isoindex --isoindex-precision int4
     ==========  =========  ========  =====  ==============  ========================================
 
-    Pass-1 screening sensitivity to ``--isoindex-z`` (paper 256K GovReport ablation,
-    ``int6`` / ``2+4b``, budget 512 groups / 2,048 tokens):
+    Pass-1 screening sensitivity to ``--isoindex-z`` (256K GovReport reference
+    sweep, ``int6`` / ``2+4b``, budget 512 groups / 2,048 tokens):
 
     =====  =============  ==========  =============  =================
     z      Survivors (%)  Recall@512  Certain (%)    Certain Prec. (%)
@@ -132,13 +301,16 @@ class IsoIndexParameters(ParameterGroup):
     =====  =============  ==========  =============  =================
     """
 
+    manifest_prefix: ClassVar[str | None] = "isoindex"
+    dict_section: ClassVar[str | None] = "isoindex"
+
     enabled: bool = param(
         False,
         flag="--isoindex",
         group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
+        scope=ParameterScope.TARGET_WEIGHT,
         help="enable IsoIndex CuTeDSL bit-plane sparse indexer for Qwen4-35B-A3B target QSA "
-             "layers (defaults to paper IsoBal preset: int6 / 2+4b, 24.5 B/tok/layer, z=1.0); "
+             "layers (defaults to IsoBal: int6 / 2+4b, 24.5 B/tok/layer, z=1.0); "
              "auto-calibrates and caches per-layer dual gauges (.safetensors) during export from "
              "the bundled multi-domain dataset (or --isoindex-calibration-dataset PATH); sets KV "
              "page size to 128 tokens; requires SM120/SM121 GPUs",
@@ -148,10 +320,10 @@ class IsoIndexParameters(ParameterGroup):
         flag="--isoindex-precision",
         choices=ISOINDEX_PRECISIONS,
         group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
+        scope=ParameterScope.TARGET_WEIGHT,
         default_label="int6",
         help="IsoIndex compressed-key bit-plane precision: int6 (2+4b, 64 levels, 24.5 B/tok/layer; "
-             "paper IsoBal/IsoAcc) or int4 (2+2b, 16 levels, 16.5 B/tok/layer; paper IsoFast); "
+             "IsoBal/IsoAcc) or int4 (2+2b, 16 levels, 16.5 B/tok/layer; IsoFast); "
              "requires --isoindex",
     )
     calibration_dataset: str | None = param(
@@ -160,7 +332,7 @@ class IsoIndexParameters(ParameterGroup):
         metavar="PATH",
         value_type=str,
         group="advanced options",
-        scope=ParameterScope.TARGET_WEIGHT,
+        scope=ParameterScope.NONE,
         help="override the bundled multi-domain calibration dataset with a custom .jsonl or "
              ".jsonl.gz file (each line containing a 'text' field and optional 'domain' field) "
              "for export-time IsoIndex dual-gauge calibration; hashed into the gauge cache key; "
@@ -175,8 +347,8 @@ class IsoIndexParameters(ParameterGroup):
         scope=ParameterScope.DEPLOYMENT,
         default_label="1.0",
         help="Pass-1 Bachelier-Stein screening half-width z (> 0) in [mu +/- z*sigma]: larger z "
-             "sends more boundary candidates to Pass-2 refinement for higher recall (1.0 = paper "
-             "IsoBal/IsoFast, 1.5 = paper IsoAcc); requires --isoindex",
+             "sends more boundary candidates to Pass-2 refinement for higher recall (1.0 = "
+             "IsoBal/IsoFast, 1.5 = IsoAcc); requires --isoindex",
     )
 
     @property
@@ -200,9 +372,18 @@ class IsoIndexParameters(ParameterGroup):
         if not self.enabled:
             if "--isoindex-precision" in context.explicit_flags or self.precision != "int6":
                 raise UsageError("--isoindex-precision requires --isoindex")
-            if self.calibration_dataset is not None:
+            if (
+                "--isoindex-calibration-dataset" in context.explicit_flags
+                or self.calibration_dataset is not None
+            ):
                 raise UsageError("--isoindex-calibration-dataset requires --isoindex")
-            if "--isoindex-z" in context.explicit_flags:
+            if (
+                "--isoindex-z" in context.explicit_flags
+                or isinstance(self.z_param, bool)
+                or not isinstance(self.z_param, (int, float))
+                or not math.isfinite(float(self.z_param))
+                or float(self.z_param) != 1.0
+            ):
                 raise UsageError("--isoindex-z requires --isoindex")
             return
 
@@ -272,38 +453,19 @@ class IsoIndexParameters(ParameterGroup):
         has_classic_mtp = spec_method == "mtp"
         speculative_tokens = 7 if has_spec else 0
         vision = None if root is None else root.vision
-        lmo = (
-            vision is not None
-            and root is not None
-            and vision.effective_image_concurrency(root.max_concurrency) == 0
+        lmo = root is not None and (
+            vision is None or vision.effective_image_concurrency(root.max_concurrency) == 0
         )
         position_axes = 1 if lmo else 3
 
-        from .state import HybridStateLayout
-
-        # Compute exact continuation-row delta between baseline 64-token QSA and
-        # 128-token IsoIndex. DFlash2/Tether draft regions are identical in both
-        # layouts and sit after target QSA regions, so comparing without classic
-        # MTP draft regions yields the exact target delta for DFlash2/Tether too.
-        base_layout = HybridStateLayout.build(
-            speculative_tokens=speculative_tokens,
+        state_row_delta = isoindex_state_row_delta(
             world_size=world_size,
-            draft_config=None if has_classic_mtp or not has_spec else _NON_MTP_SENTINEL,
-            geometry=QWEN4_35B_GEOMETRY,
-            page_size=64,
-            position_axes=3,
-            isoindex_lsb_bits=None,
-        )
-        iso_layout = HybridStateLayout.build(
+            lsb_bits=self.lsb_bits,
             speculative_tokens=speculative_tokens,
-            world_size=world_size,
-            draft_config=None if has_classic_mtp or not has_spec else _NON_MTP_SENTINEL,
-            geometry=QWEN4_35B_GEOMETRY,
-            page_size=ISOINDEX_PAGE_TOKENS,
             position_axes=position_axes,
-            isoindex_lsb_bits=self.lsb_bits,
+            include_classic_mtp_draft=has_classic_mtp,
+            geometry=QWEN4_35B_GEOMETRY,
         )
-        state_row_delta = iso_layout.row_bytes - base_layout.row_bytes
         page_bytes = isoindex_total_page_bytes(
             world_size=world_size,
             lsb_bits=self.lsb_bits,
@@ -317,9 +479,9 @@ class IsoIndexParameters(ParameterGroup):
         )
 
     def manifest_parameters(self, context: ParameterContext):
-        entries = super().manifest_parameters(context)
+        del context
         if not self.enabled:
-            return entries
+            return []
         from .isoindex_calibration import (
             CALIBRATION_VERSION,
             calibration_corpus_path,
@@ -337,21 +499,30 @@ class IsoIndexParameters(ParameterGroup):
             raise UsageError(
                 f"failed to read IsoIndex calibration dataset {corpus}: {exc}"
             ) from exc
-        entries.extend(
-            (
-                ("qwen4.isoindex_mode", ParameterScope.DEPLOYMENT, self.mode),
-                ("qwen4.isoindex_z", ParameterScope.DEPLOYMENT, float(self.z_param)),
-                ("qwen4.isoindex_gauges_sha256", ParameterScope.TARGET_WEIGHT, digest),
-            )
-        )
-        return entries
+        return [
+            ("qwen4.isoindex_mode", ParameterScope.TARGET_WEIGHT, self.mode),
+            ("qwen4.isoindex_z", ParameterScope.DEPLOYMENT, float(self.z_param)),
+            ("qwen4.isoindex_gauges_sha256", ParameterScope.TARGET_WEIGHT, digest),
+        ]
 
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        return super().reproduction_args(context)
 
-class _NonMtpSentinel:
-    """Internal marker so HybridStateLayout omits classic MTP draft regions during planning."""
-
-
-_NON_MTP_SENTINEL = _NonMtpSentinel()
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        del context
+        if not self.enabled:
+            return {}
+        return {
+            "isoindex": {
+                "enabled": True,
+                "precision": self.precision,
+                "mode": self.mode,
+                "calibration_dataset": self.calibration_dataset,
+                "z_param": float(self.z_param),
+            }
+        }
 
 
 @weight_container(("mu_k_nope", "gq_rope", "gk_rope", "GQ_nope", "GK_nope", "rad128"))
@@ -367,9 +538,9 @@ class LayerIsoIndexGauge:
     rad128: torch.Tensor
 
     def as_b12x_gauge(self) -> IsoIndexGauge:
-        from b12x.attention.isoindex._gauges import IsoIndexGauge
+        gauge_cls = b12x_isoindex_symbol("IsoIndexGauge")
 
-        return IsoIndexGauge.from_validated(
+        return gauge_cls.from_validated(
             mu_k_nope=self.mu_k_nope,
             gq_rope=self.gq_rope,
             gk_rope=self.gk_rope,
@@ -391,9 +562,9 @@ class IsoIndexRuntimeTables:
     dummy_i64: torch.Tensor
 
     def as_b12x_tables(self) -> b12x_isoindex.IsoIndexTables:
-        from b12x.attention import isoindex as b12x_isoindex
+        module = b12x_isoindex_module()
 
-        return b12x_isoindex.IsoIndexTables(
+        return module.IsoIndexTables(
             lsb_bits=self.lsb_bits,
             lut=self.lut,
             sub_thresh=self.sub_thresh,
@@ -443,12 +614,11 @@ class IsoIndexSidecar:
         gauges_path: str | Path,
     ) -> IsoIndexSidecar:
         import torch
-        from b12x.attention import isoindex as b12x_isoindex
-        from b12x.attention.isoindex._gauges import (
-            gauge_file_sha256,
-            load_gauges,
-        )
         from ignition.preparation.persistent import persistent_empty
+
+        module = b12x_isoindex_module()
+        load_gauges = b12x_isoindex_symbol("load_gauges")
+        gauge_file_sha256 = b12x_isoindex_symbol("gauge_file_sha256")
 
         target_layers = tuple(int(layer) for layer in qsa_layers)
         dev = torch.device(device)
@@ -473,7 +643,7 @@ class IsoIndexSidecar:
             )
             for layer, g in loaded.items()
         }
-        raw_tables = b12x_isoindex.allocate_tables(int(lsb_bits), "cpu")
+        raw_tables = module.allocate_tables(int(lsb_bits), "cpu")
         tables = IsoIndexRuntimeTables(
             lsb_bits=int(lsb_bits),
             lut=persist(raw_tables.lut),
@@ -505,13 +675,17 @@ class IsoIndexQSAState:
     raw_interval_start_positions: torch.Tensor
     lsb_bits: int = 4
 
-    PAGE_FIELDS: tuple[str, ...] = (
+    PAGE_FIELDS: ClassVar[tuple[str, ...]] = (
         "main_k_cache",
         "main_v_cache",
         "isoindex_msb",
         "isoindex_lsb",
         "isoindex_scale",
     )
+
+    @property
+    def selector_cache_anchor(self) -> torch.Tensor:
+        return self.isoindex_msb
 
     @classmethod
     def allocate(
@@ -529,9 +703,8 @@ class IsoIndexQSAState:
         if pages <= 0 or slots <= 0:
             raise ValueError("IsoIndex page and state capacities must be positive")
         import torch
-        from b12x.attention import isoindex as b12x_isoindex
 
-        req = b12x_isoindex.cache_requirements(
+        req = b12x_isoindex_module().cache_requirements(
             main_page_size=page_size,
             kv_heads=kv_heads,
             lsb_bits=lsb_bits,
@@ -609,14 +782,26 @@ class IsoIndexQSAState:
 
 
 __all__ = [
+    "ISOINDEX_GAUGE_KEYS",
     "ISOINDEX_MODES",
     "ISOINDEX_PAGE_TOKENS",
+    "ISOINDEX_PRECISIONS",
+    "ISOINDEX_SIDECAR_KEYS",
+    "ISOINDEX_TABLE_KEYS",
     "IsoIndexParameters",
     "IsoIndexQSAState",
     "IsoIndexRuntimeTables",
     "IsoIndexSidecar",
     "LayerIsoIndexGauge",
+    "b12x_isoindex_module",
+    "b12x_isoindex_symbol",
+    "bind_qsa_plan",
+    "isoindex_sentinels",
+    "isoindex_state_row_delta",
     "isoindex_target_layer_page_bytes",
     "isoindex_total_page_bytes",
     "lsb_bits_for_mode",
+    "mode_for_precision",
+    "pack_isoindex_sidecar",
+    "unpack_isoindex_binding_kwargs",
 ]

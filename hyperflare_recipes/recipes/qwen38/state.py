@@ -27,6 +27,98 @@ COPY = 0
 RESET = 1
 
 
+def _target_qsa_state_specs(
+    geometry: QwenGeometry,
+    *,
+    world_size: int,
+    speculative_tokens: int,
+    page_size: int,
+    position_axes: int,
+    isoindex_lsb_bits: int | None,
+) -> list[tuple[str, tuple[int, ...], torch.dtype]]:
+    kv_heads = max(1, geometry.num_key_value_heads // world_size)
+    specs: list[tuple[str, tuple[int, ...], torch.dtype]] = []
+    if isoindex_lsb_bits is not None:
+        from .isoindex import b12x_isoindex_module
+
+        iso_geometry = b12x_isoindex_module().cache_requirements(
+            main_page_size=page_size,
+            position_axes=position_axes,
+            kv_heads=kv_heads,
+            max_speculative_tokens=speculative_tokens,
+            lsb_bits=isoindex_lsb_bits,
+            kv_dtype=torch.float8_e4m3fn,
+        )
+        for layer in geometry.qsa_layers:
+            specs.extend(
+                (
+                    (f"qsa.{layer}.raw_keys", iso_geometry.raw_k_ring_shape, torch.bfloat16),
+                    (f"qsa.{layer}.raw_positions", iso_geometry.raw_logical_positions_shape, torch.int64),
+                    (f"qsa.{layer}.raw_rope", iso_geometry.raw_rope_positions_shape, torch.int64),
+                    (f"qsa.{layer}.raw_anchor", (1,), torch.int64),
+                    (f"qsa.{layer}.boundary_key", iso_geometry.main_k_page_shape, iso_geometry.kv_dtype),
+                    (f"qsa.{layer}.boundary_value", iso_geometry.main_v_page_shape, iso_geometry.kv_dtype),
+                    (f"qsa.{layer}.boundary_msb", iso_geometry.isoindex_msb_page_shape, torch.uint8),
+                    (f"qsa.{layer}.boundary_lsb", iso_geometry.isoindex_lsb_page_shape, torch.uint8),
+                    (f"qsa.{layer}.boundary_scale", iso_geometry.isoindex_scale_page_shape, torch.float16),
+                )
+            )
+        return specs
+    from b12x.attention import qsa
+
+    qsa_geometry = qsa.cache_requirements(
+        main_page_size=page_size,
+        position_axes=3,
+        kv_heads=kv_heads,
+        max_speculative_tokens=speculative_tokens,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+    for layer in geometry.qsa_layers:
+        specs.extend(
+            (
+                (f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16),
+                (f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64),
+                (f"qsa.{layer}.raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64),
+                (f"qsa.{layer}.raw_anchor", (1,), torch.int64),
+                (f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype),
+                (f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype),
+                (f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16),
+            )
+        )
+    return specs
+
+
+def _draft_qsa_state_specs(
+    geometry: QwenGeometry,
+    *,
+    world_size: int,
+    speculative_tokens: int,
+    page_size: int,
+) -> list[tuple[str, tuple[int, ...], torch.dtype]]:
+    from b12x.attention import qsa
+
+    kv_heads = max(1, geometry.num_key_value_heads // world_size)
+    qsa_geometry = qsa.cache_requirements(
+        main_page_size=page_size,
+        position_axes=3,
+        kv_heads=kv_heads,
+        max_speculative_tokens=speculative_tokens,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+    return [
+        ("draft_raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16),
+        ("draft_raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64),
+        ("draft_raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64),
+        ("draft_raw_anchor", (1,), torch.int64),
+        ("draft_boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype),
+        ("draft_boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype),
+        ("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16),
+        ("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype),
+        ("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype),
+        ("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16),
+    ]
+
+
 @dataclass(frozen=True)
 class HybridStateLayout(StateLayout):
     """Byte layout for one complete consumed-prefix continuation state."""
@@ -73,65 +165,33 @@ class HybridStateLayout(StateLayout):
         add("consumed_tokens", (1,), torch.int64)
         add("ple_history", (2,), torch.int64)
         add("rope_delta", (1,), torch.int64)
-        from b12x.attention import qsa
-
-        kv_heads = max(1, g.num_key_value_heads // world_size)
-        if isoindex_lsb_bits is not None:
-            from b12x.attention import isoindex as b12x_isoindex
-
-            iso_geometry = b12x_isoindex.cache_requirements(
-                main_page_size=page_size,
+        specifications.extend(
+            _target_qsa_state_specs(
+                g,
+                world_size=world_size,
+                speculative_tokens=speculative_tokens,
+                page_size=page_size,
                 position_axes=position_axes,
-                kv_heads=kv_heads,
-                max_speculative_tokens=speculative_tokens,
-                lsb_bits=isoindex_lsb_bits,
-                kv_dtype=torch.float8_e4m3fn,
+                isoindex_lsb_bits=isoindex_lsb_bits,
             )
-            for layer in g.qsa_layers:
-                add(f"qsa.{layer}.raw_keys", iso_geometry.raw_k_ring_shape, torch.bfloat16)
-                add(f"qsa.{layer}.raw_positions", iso_geometry.raw_logical_positions_shape, torch.int64)
-                add(f"qsa.{layer}.raw_rope", iso_geometry.raw_rope_positions_shape, torch.int64)
-                add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
-                add(f"qsa.{layer}.boundary_key", iso_geometry.main_k_page_shape, iso_geometry.kv_dtype)
-                add(f"qsa.{layer}.boundary_value", iso_geometry.main_v_page_shape, iso_geometry.kv_dtype)
-                add(f"qsa.{layer}.boundary_msb", iso_geometry.isoindex_msb_page_shape, torch.uint8)
-                add(f"qsa.{layer}.boundary_lsb", iso_geometry.isoindex_lsb_page_shape, torch.uint8)
-                add(f"qsa.{layer}.boundary_scale", iso_geometry.isoindex_scale_page_shape, torch.float16)
-        qsa_geometry = qsa.cache_requirements(
-            main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
-            max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
         )
-        if isoindex_lsb_bits is None:
-            for layer in g.qsa_layers:
-                add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
-                add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
-                add(f"qsa.{layer}.raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
-                add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
-                add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
-                add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-                add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
         from hyperflare_recipes.components.tether_geometry import TetherConfig
-        from .isoindex import _NonMtpSentinel
 
         is_tether = isinstance(draft_config, TetherConfig)
-        is_non_mtp_sentinel = isinstance(draft_config, _NonMtpSentinel)
         ring = 0
-        if speculative_tokens and (draft_config is None or is_tether or is_non_mtp_sentinel):
+        if speculative_tokens and (draft_config is None or is_tether):
             add("target_residual", (g.residual_width,), torch.bfloat16)
         if speculative_tokens and draft_config is None:
             add("target_residual_position", (3,), torch.int64)
-            ring = qsa_geometry.raw_ring_capacity
-            add("draft_raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
-            add("draft_raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
-            add("draft_raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
-            add("draft_raw_anchor", (1,), torch.int64)
-            add("draft_boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
-            add("draft_boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
-            add("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
-            add("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
-        if draft_config is not None and not is_tether and not is_non_mtp_sentinel:
+            draft_specs = _draft_qsa_state_specs(
+                g,
+                world_size=world_size,
+                speculative_tokens=speculative_tokens,
+                page_size=page_size,
+            )
+            ring = draft_specs[0][1][0]
+            specifications.extend(draft_specs)
+        if draft_config is not None and not is_tether:
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
 
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))

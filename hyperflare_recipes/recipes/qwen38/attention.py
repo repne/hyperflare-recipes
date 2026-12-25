@@ -9,9 +9,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
+from typing import ClassVar
 
 import torch
-from b12x.attention import isoindex as b12x_isoindex, paged_kv_write, qsa
+from b12x.attention import paged_kv_write, qsa
 from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.preparation import PreparationSession, PreparedCall
 
@@ -25,12 +26,18 @@ from hyperflare_recipes.components.head_norm_rope import (
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
-from hyperflare_recipes.fixtures import isoindex as isoindex_fixtures, qsa as qsa_fixtures
+from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
-from .attention_overlap import ConcurrentAttention, FunctionalQSA, _unpack_isoindex_binding_kwargs
-from .isoindex import IsoIndexQSAState
+from .attention_overlap import ConcurrentAttention, FunctionalQSA
+from .isoindex import (
+    IsoIndexQSAState,
+    b12x_isoindex_module,
+    bind_qsa_plan,
+    pack_isoindex_sidecar,
+    unpack_isoindex_binding_kwargs,
+)
 from .qsa_sharded import (
     COMPRESS_RATIO,
     DEFAULT_SCORE_WORKSPACE_BYTES,
@@ -178,6 +185,16 @@ class QSAState:
     raw_logical_positions: torch.Tensor
     raw_rope_positions: torch.Tensor
     raw_interval_start_positions: torch.Tensor
+
+    PAGE_FIELDS: ClassVar[tuple[str, ...]] = (
+        "main_k_cache",
+        "main_v_cache",
+        "compressed_k_cache",
+    )
+
+    @property
+    def selector_cache_anchor(self) -> torch.Tensor:
+        return self.compressed_k_cache
 
     @classmethod
     def allocate(cls, *, pages: int, slots: int, device: torch.device,
@@ -477,6 +494,7 @@ class PreparedAttention:
             None if use_sharded or cache_only or self.isoindex_enabled
             else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         )
+        b12x_isoindex = b12x_isoindex_module() if self.isoindex_enabled else None
         if self.isoindex_enabled:
             pos_axes = self.isoindex_position_axes
             caps = b12x_isoindex.Caps(
@@ -617,18 +635,7 @@ class PreparedAttention:
             self.plan = b12x_isoindex.plan(
                 caps, invocation=b12x_isoindex.invocation_from_tensors(caps, **operands)
             )
-            self.binding_kwargs.update(
-                gauge_mu_k_nope=isoindex_gauge.mu_k_nope,
-                gauge_gq_rope=isoindex_gauge.gq_rope,
-                gauge_gk_rope=isoindex_gauge.gk_rope,
-                gauge_GQ_nope=isoindex_gauge.GQ_nope,
-                gauge_GK_nope=isoindex_gauge.GK_nope,
-                gauge_rad128=isoindex_gauge.rad128,
-                tables_lut=isoindex_tables.lut,
-                tables_sub_thresh=isoindex_tables.sub_thresh,
-                tables_dummy_f32=isoindex_tables.dummy_f32,
-                tables_dummy_i64=isoindex_tables.dummy_i64,
-            )
+            self.binding_kwargs.update(pack_isoindex_sidecar(isoindex_gauge, isoindex_tables))
         else:
             self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
         k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
@@ -639,7 +646,7 @@ class PreparedAttention:
 
         def _bind_kwargs():
             if self.isoindex_enabled:
-                return _unpack_isoindex_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits)
+                return unpack_isoindex_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits)
             return self.binding_kwargs
 
         def prepare(materialized):
@@ -648,40 +655,36 @@ class PreparedAttention:
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 
-        if self.isoindex_enabled:
-            benchmark_inputs = isoindex_fixtures.input_factory(
-                caps,
-                _bind_kwargs(),
-                self.dynamic(),
-                storage=getattr(session, "benchmark_storage", None),
-                session=session,
-            )
-            declare(
-                session,
-                (
-                    self.plan.request(
-                        name=f"{name}.isoindex",
-                        prepare_call=prepare,
-                        benchmark_call=partial(
-                            isoindex_fixtures.benchmark_call,
-                            inputs=benchmark_inputs,
-                            workspace=workspace,
-                        ),
+        benchmark_inputs = qsa_fixtures.input_factory(
+            caps,
+            _bind_kwargs(),
+            self.dynamic(),
+            storage=getattr(session, "benchmark_storage", None),
+            session=session,
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=f"{name}.{'isoindex' if self.isoindex_enabled else 'qsa'}",
+                    prepare_call=prepare,
+                    benchmark_call=partial(
+                        qsa_fixtures.benchmark_call,
+                        inputs=benchmark_inputs,
+                        workspace=workspace,
                     ),
                 ),
-            )
-        else:
-            benchmark_inputs = qsa_fixtures.input_factory(caps, self.binding_kwargs, self.dynamic(),
-                storage=getattr(session, "benchmark_storage", None), session=session)
-            declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare,
-                benchmark_call=partial(qsa_fixtures.benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
+            ),
+        )
 
         def refresh():
             self.workspace = planned_scratch(self.plan.scratch_specs(), workspace)
-            if self.isoindex_enabled:
-                self.binding = b12x_isoindex.bind(self.plan, scratch=self.workspace, **_bind_kwargs())
-            else:
-                self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+            self.binding = bind_qsa_plan(
+                self.plan,
+                scratch=self.workspace,
+                kwargs=self.binding_kwargs,
+                isoindex_lsb_bits=self.isoindex_lsb_bits,
+            )
 
         register_finalizer(session, refresh, workspace=workspace)
         self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
@@ -782,12 +785,7 @@ class PreparedAttention:
         for name in ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
             if getattr(state, name).data_ptr() != getattr(self.state, name).data_ptr():
                 raise ValueError("page rebinding must preserve raw selector state storage")
-        page_fields = (
-            ("main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale")
-            if self.isoindex_enabled
-            else ("main_k_cache", "main_v_cache", "compressed_k_cache")
-        )
-        for name in page_fields:
+        for name in self.state.PAGE_FIELDS:
             before, after = getattr(self.state, name), getattr(state, name)
             if (before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
                     or before.dtype != after.dtype or before.device != after.device):
@@ -799,14 +797,12 @@ class PreparedAttention:
         if self.binding_kwargs is None:
             self.state = state
             return
-        if self.isoindex_enabled:
-            self.binding = b12x_isoindex.bind(
-                self.plan,
-                scratch=self.workspace,
-                **_unpack_isoindex_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
-            )
-        else:
-            self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+        self.binding = bind_qsa_plan(
+            self.plan,
+            scratch=self.workspace,
+            kwargs=self.binding_kwargs,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
         if self.sharded is not None:
             self.sharded.rebind_pages_for_preparation(state)
         self.write_kwargs.update(k_cache=state.main_k_cache, v_cache=state.main_v_cache)

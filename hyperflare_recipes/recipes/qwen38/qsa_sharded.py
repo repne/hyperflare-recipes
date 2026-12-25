@@ -31,7 +31,7 @@ import weakref
 import torch
 import triton
 import triton.language as tl
-from b12x.attention import isoindex as b12x_isoindex, qsa
+from b12x.attention import qsa
 from b12x.attention.qsa import run_sharded_attention as _run_attention
 from b12x.preparation import PreparedCall
 
@@ -40,7 +40,12 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
-from .attention_overlap import _unpack_isoindex_binding_kwargs
+from .isoindex import (
+    ISOINDEX_SIDECAR_KEYS,
+    b12x_isoindex_module,
+    bind_qsa_plan,
+    unpack_isoindex_binding_kwargs,
+)
 
 ROW_BLOCK = 32
 GROUP_BUDGET = 512
@@ -92,29 +97,14 @@ _QSA_COMMON_CONSTANT_NAMES = (
 _ISOINDEX_COMMON_CONSTANT_NAMES = (
     "main_k_cache",
     "main_v_cache",
-    "isoindex_msb",
-    "isoindex_lsb",
-    "isoindex_scale",
-    "raw_k_ring",
-    "raw_logical_positions",
-    "raw_rope_positions",
-    "raw_interval_start_positions",
+    *_ISOINDEX_CACHE_MUTABLE_FIELDS,
     "index_q_norm_weight",
     "index_k_norm_weight",
     "rope_cos",
     "rope_sin",
     "k_descale",
     "v_descale",
-    "gauge_mu_k_nope",
-    "gauge_gq_rope",
-    "gauge_gk_rope",
-    "gauge_GQ_nope",
-    "gauge_GK_nope",
-    "gauge_rad128",
-    "tables_lut",
-    "tables_sub_thresh",
-    "tables_dummy_f32",
-    "tables_dummy_i64",
+    *ISOINDEX_SIDECAR_KEYS,
 )
 _FULL_DYNAMIC_FIELDS = (
     "query",
@@ -667,6 +657,7 @@ class PreparedShardedQSA:
             send_cols = DECODE_GATHER_COLUMNS
 
         # Build selection-only plan with identical Caps/Query across all ranks.
+        b12x_isoindex = b12x_isoindex_module() if self.is_isoindex else None
         if self.is_isoindex:
             pos_axes = attention.isoindex_position_axes
             select_caps = b12x_isoindex.Caps(
@@ -767,11 +758,7 @@ class PreparedShardedQSA:
                 invocation=b12x_isoindex.invocation_from_tensors(select_caps, **select_operands),
                 override=b12x_isoindex.IsoIndexConfig(backend="cutedsl", sparse_gqa_direct_kv_warps=2),
             )
-            for key in (
-                "gauge_mu_k_nope", "gauge_gq_rope", "gauge_gk_rope",
-                "gauge_GQ_nope", "gauge_GK_nope", "gauge_rad128",
-                "tables_lut", "tables_sub_thresh", "tables_dummy_f32", "tables_dummy_i64",
-            ):
+            for key in ISOINDEX_SIDECAR_KEYS:
                 select_binding_kwargs[key] = attention.binding_kwargs[key]
         else:
             # Pin sparse_gqa_direct_kv_warps since select_plan never executes sparse attention.
@@ -806,7 +793,7 @@ class PreparedShardedQSA:
 
         def _select_bind_kwargs():
             if self.is_isoindex:
-                return _unpack_isoindex_binding_kwargs(self.select_binding_kwargs, self.isoindex_lsb_bits)
+                return unpack_isoindex_binding_kwargs(self.select_binding_kwargs, self.isoindex_lsb_bits)
             return self.select_binding_kwargs
 
         def prepare_select(materialized):
@@ -821,14 +808,12 @@ class PreparedShardedQSA:
 
         def refresh_select():
             self.select_workspace = planned_scratch(self.select_plan.scratch_specs(), workspace)
-            if self.is_isoindex:
-                self.select_binding = b12x_isoindex.bind(
-                    self.select_plan, scratch=self.select_workspace, **_select_bind_kwargs()
-                )
-            else:
-                self.select_binding = qsa.bind(
-                    self.select_plan, scratch=self.select_workspace, **self.select_binding_kwargs
-                )
+            self.select_binding = bind_qsa_plan(
+                self.select_plan,
+                scratch=self.select_workspace,
+                kwargs=self.select_binding_kwargs,
+                isoindex_lsb_bits=self.isoindex_lsb_bits,
+            )
 
         register_finalizer(session, refresh_select, workspace=workspace)
 
@@ -851,23 +836,14 @@ class PreparedShardedQSA:
     def rebind_pages_for_preparation(self, state) -> None:
         if self.select_binding_kwargs is None:
             return
-        page_fields = (
-            ("main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale")
-            if self.is_isoindex
-            else ("main_k_cache", "main_v_cache", "compressed_k_cache")
-        )
-        for name in page_fields:
+        for name in state.PAGE_FIELDS:
             self.select_binding_kwargs[name] = getattr(state, name)
-        if self.is_isoindex:
-            self.select_binding = b12x_isoindex.bind(
-                self.select_plan,
-                scratch=self.select_workspace,
-                **_unpack_isoindex_binding_kwargs(self.select_binding_kwargs, self.isoindex_lsb_bits),
-            )
-        else:
-            self.select_binding = qsa.bind(
-                self.select_plan, scratch=self.select_workspace, **self.select_binding_kwargs
-            )
+        self.select_binding = bind_qsa_plan(
+            self.select_plan,
+            scratch=self.select_workspace,
+            kwargs=self.select_binding_kwargs,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
 
     def functional(self, *, session):
         self.gather.functional(session=session)
@@ -886,16 +862,14 @@ class PreparedShardedQSA:
         bindings["output"] = reads[count]
         bindings["selected_positions"] = reads[count + 1]
         dynamic = dict(zip(self.dynamic_fields, reads[count + 2:], strict=True))
-        if self.is_isoindex:
-            binding = b12x_isoindex.bind(
-                self.plan,
-                scratch=workspace,
-                **_unpack_isoindex_binding_kwargs(bindings, self.isoindex_lsb_bits),
-            )
-            b12x_isoindex.run(binding, **dynamic, cache_only=True)
-            return
-        binding = qsa.bind(self.plan, scratch=workspace, **bindings)
-        qsa.run(binding, **dynamic, cache_only=True)
+        binding = bind_qsa_plan(
+            self.plan,
+            scratch=workspace,
+            kwargs=bindings,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
+        runner = b12x_isoindex_module() if self.is_isoindex else qsa
+        runner.run(binding, **dynamic, cache_only=True)
 
     def run_select(self, reads, send, workspace):
         n_common = len(self.common_constant_names)
@@ -916,24 +890,14 @@ class PreparedShardedQSA:
             "output": out_buf[:self.local_rows],
             "selected_positions": sel_buf[:self.local_rows],
         }
-        if self.is_isoindex:
-            binding = b12x_isoindex.bind(
-                self.select_plan,
-                scratch=workspace,
-                **_unpack_isoindex_binding_kwargs(bind_kwargs, self.isoindex_lsb_bits),
-            )
-            selection = b12x_isoindex.select_groups(
-                binding,
-                index_query=index_query,
-                request_ids=request_ids,
-                query_positions=query_positions,
-                rope_positions=rope_positions,
-                sequence_lengths=sequence_lengths,
-            )
-            send.view(torch.int32).copy_(selection.group_ids)
-            return
-        binding = qsa.bind(self.select_plan, scratch=workspace, **bind_kwargs)
-        selection = qsa.select_groups(
+        binding = bind_qsa_plan(
+            self.select_plan,
+            scratch=workspace,
+            kwargs=bind_kwargs,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
+        runner = b12x_isoindex_module() if self.is_isoindex else qsa
+        selection = runner.select_groups(
             binding,
             index_query=index_query,
             request_ids=request_ids,
@@ -965,18 +929,14 @@ class PreparedShardedQSA:
             "output": output,
             "selected_positions": selected_positions,
         }
-        if self.is_isoindex:
-            binding = b12x_isoindex.bind(
-                self.plan,
-                scratch=workspace,
-                **_unpack_isoindex_binding_kwargs(bind_kwargs, self.isoindex_lsb_bits),
-            )
-            b12x_isoindex.run_sharded_attention(
-                binding, query=query, request_ids=request_ids, query_positions=query_positions
-            )
-            return
-        binding = qsa.bind(self.plan, scratch=workspace, **bind_kwargs)
-        _run_attention(binding, query=query, request_ids=request_ids, query_positions=query_positions)
+        binding = bind_qsa_plan(
+            self.plan,
+            scratch=workspace,
+            kwargs=bind_kwargs,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
+        attend = b12x_isoindex_module().run_sharded_attention if self.is_isoindex else _run_attention
+        attend(binding, query=query, request_ids=request_ids, query_positions=query_positions)
 
     def run_group_select_async(
         self, source, projected_index_read, cache_reads, cache_writes, select_reads,

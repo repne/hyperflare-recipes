@@ -268,6 +268,8 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
             attention.parallel_projections is not None,
             getattr(attention, "isoindex_enabled", False),
             getattr(attention, "isoindex_lsb_bits", None),
+            getattr(attention, "isoindex_position_axes", 3),
+            getattr(attention, "isoindex_z", 1.0),
         )
     return (
         "gdn",
@@ -1497,7 +1499,17 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
     has_grammar = getattr(decoder, "grammar_delivery", None) is not None
     begin_variant = "shared.g" if has_grammar else "shared"
     tail_variant = f"{variant}.g" if has_grammar and not variant.endswith(".g") else variant
-    begin_sig = (state.mode, tokens, rows, pages, decoder.sample, has_inj, has_abs, has_score)
+    begin_sig = (
+        state.mode,
+        tokens,
+        rows,
+        pages,
+        decoder.sample,
+        has_inj,
+        has_abs,
+        has_score,
+        has_isoindex,
+    )
     begin_stage = CompiledStage(
         key=f"qwen38.begin.{state.mode}.t{tokens}.r{rows}",
         forward=_DecoderBeginStage(
@@ -1535,6 +1547,7 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
         pred_specs if prev_pred else ()
     )
     last_layer = decoder.layers[-1]
+    is_last_qsa = (len(decoder.layers) - 1) % 4 == 3
     tail_has_moe = last_layer[3] is not None
     tail_depends_on_tiered = tail_has_moe or prev_pred
     tail_sig = (
@@ -1549,8 +1562,10 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
         decoder._single_row_final_mixer,
         decoder.scoring is not None,
         has_abs,
+        has_isoindex,
         prev_kind,
         prev_pred,
+        _attn_structural_tag(last_layer[1], is_qsa=is_last_qsa),
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
     )
     tail_stage = CompiledStage(
@@ -1627,7 +1642,17 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
     draft_steps = len(spec_round.operations[1])
     has_grammar = getattr(spec_round, "grammar_delivery", None) is not None
     spec_variant = f"{variant}.g" if has_grammar and not variant.endswith(".g") else variant
-    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, draft_steps, pages, has_gdn_records)
+    begin_sig = (
+        "spec_begin",
+        spec_round.name,
+        b,
+        w,
+        tokens,
+        draft_steps,
+        pages,
+        has_gdn_records,
+        has_isoindex,
+    )
     begin_stage = CompiledStage(
         key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}",
         forward=_SpeculativeBeginStage(spec_round),
@@ -1670,6 +1695,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         + (pred_specs if prev_pred else ())
     )
     last_layer = decoder.layers[-1]
+    is_last_qsa = (len(decoder.layers) - 1) % 4 == 3
     tail_sig = (
         "spec_tail",
         spec_round.name,
@@ -1678,8 +1704,10 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         tokens,
         pages,
         has_gdn_records,
+        has_isoindex,
         prev_kind,
         prev_pred,
+        _attn_structural_tag(last_layer[1], is_qsa=is_last_qsa),
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
     )
     tail_stage = CompiledStage(

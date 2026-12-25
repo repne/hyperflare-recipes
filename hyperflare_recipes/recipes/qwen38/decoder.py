@@ -2050,10 +2050,10 @@ class PreparedDecoder:
                 attention(attn_a_full, qsa_a, input_encoded_bases=bases_a)
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
-                    cache_anchor = (
-                        attention.state.isoindex_msb
-                        if getattr(attention, "isoindex_enabled", False)
-                        else attention.state.compressed_k_cache
+                    cache_anchor = getattr(
+                        attention.state,
+                        "selector_cache_anchor",
+                        getattr(attention.state, "compressed_k_cache", None),
                     )
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, cache_anchor)
                     if prev_shared_b_sh is not None:
@@ -2071,10 +2071,10 @@ class PreparedDecoder:
                 attn_b_full = cr_ag_1.finish(p_ag_b, mixed_b_sh)
                 bases_b, _ = self._unpack_att_full(index, attn_b_full)
                 attention(attn_b_full, qsa_b, input_encoded_bases=bases_b)
-                cache_anchor = (
-                    attention.state.isoindex_msb
-                    if getattr(attention, "isoindex_enabled", False)
-                    else attention.state.compressed_k_cache
+                cache_anchor = getattr(
+                    attention.state,
+                    "selector_cache_anchor",
+                    getattr(attention.state, "compressed_k_cache", None),
                 )
                 self._finish_sharded_context_capture(
                     capture, sharded_ctx_slots, dependencies=(attn_b_full, cache_anchor),
@@ -2454,10 +2454,10 @@ class PreparedDecoder:
                 mixed_a, _ = attn_hc.mix_runtime(res_a, norm_a)
                 attention(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    cache_anchor = (
-                        attention.state.isoindex_msb
-                        if getattr(attention, "isoindex_enabled", False)
-                        else attention.state.compressed_k_cache
+                    cache_anchor = getattr(
+                        attention.state,
+                        "selector_cache_anchor",
+                        getattr(attention.state, "compressed_k_cache", None),
                     )
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, cache_anchor)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)

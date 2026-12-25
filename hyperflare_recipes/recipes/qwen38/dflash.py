@@ -127,11 +127,11 @@ class PreparedTargetState:
         req_ids = torch.where(valid, m.requests, -1)
         seq_lens = torch.where(active, m.starts + m.lengths, 0).to(torch.int32)
         if getattr(self, "has_isoindex", False):
-            iso_valid = valid & (m.requests >= 0) & (m.requests < self.rows)
-            iso_req = torch.where(iso_valid, m.requests, self.rows)
-            iso_pos = torch.where(iso_valid, m.positions, 0)
-            iso_seq = torch.cat((seq_lens, torch.zeros((1,), dtype=torch.int32, device=seq_lens.device)))
-            iso_raw = torch.cat((raw_slots, torch.full((1,), -1, dtype=torch.int64, device=raw_slots.device)))
+            from .isoindex import isoindex_sentinels
+
+            iso_req, iso_pos, iso_seq, iso_raw = isoindex_sentinels(
+                valid, m.requests, m.positions, seq_lens, raw_slots, self.rows
+            )
         else:
             iso_req = iso_pos = iso_seq = iso_raw = None
         q = QSAMetadata(m.page_table, m.page_table, raw_slots,

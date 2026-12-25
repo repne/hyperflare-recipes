@@ -297,10 +297,11 @@ class PreparedMixedState:
         raw_slots = qsa_rows("raw_state_slot_ids")
         seq_lengths = qsa_rows("sequence_lengths")
         if self.has_isoindex:
-            iso_req = torch.where(valid, m.row_ids, self.rows)
-            iso_pos = torch.where(valid, positions, 0)
-            iso_seq = torch.cat((seq_lengths, torch.zeros((1,), dtype=torch.int32, device=seq_lengths.device)))
-            iso_raw = torch.cat((raw_slots, torch.full((1,), -1, dtype=torch.int64, device=raw_slots.device)))
+            from .isoindex import isoindex_sentinels
+
+            iso_req, iso_pos, iso_seq, iso_raw = isoindex_sentinels(
+                valid, m.row_ids, positions, seq_lengths, raw_slots, self.rows
+            )
         else:
             iso_req = iso_pos = iso_seq = iso_raw = None
         qsa = QSAMetadata(table, table, raw_slots, request_ids, positions, rope,

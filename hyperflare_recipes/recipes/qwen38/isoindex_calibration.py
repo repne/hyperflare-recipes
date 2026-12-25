@@ -92,10 +92,30 @@ def load_calibration_mix(path: str | Path | None = None) -> list[dict[str, objec
     )
     docs: list[dict[str, object]] = []
     with opener(resolved) as handle:
-        for line in handle:
+        for lineno, line in enumerate(handle, start=1):
             stripped = line.strip()
-            if stripped:
-                docs.append(json.loads(stripped))
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"IsoIndex calibration corpus {resolved} line {lineno}: invalid JSON ({exc})"
+                ) from exc
+            if not isinstance(rec, dict):
+                raise ValueError(
+                    f"IsoIndex calibration corpus {resolved} line {lineno}: expected a JSON object"
+                )
+            if not isinstance(rec.get("text"), str):
+                raise ValueError(
+                    f"IsoIndex calibration corpus {resolved} line {lineno}: missing string 'text' field"
+                )
+            domain = rec.get("domain")
+            if domain is not None and not isinstance(domain, str):
+                raise ValueError(
+                    f"IsoIndex calibration corpus {resolved} line {lineno}: 'domain' must be a string"
+                )
+            docs.append(rec)
     if not docs:
         raise ValueError(f"IsoIndex calibration corpus {resolved} is empty")
     return docs
@@ -165,18 +185,31 @@ def calibration_cache_path(
     filename = f"{safe_tag}-{cache_key[:24]}.safetensors"
     if kernel_cache is not None:
         return Path(kernel_cache) / "isoindex" / filename
-    return Path(tempfile.gettempdir()) / "hyperflare-isoindex" / filename
+    uid_suffix = f"-{os.geteuid()}" if hasattr(os, "geteuid") else ""
+    return Path(tempfile.gettempdir()) / f"hyperflare-isoindex{uid_suffix}" / filename
 
 
 def _write_bytes_atomic(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp = target.with_name(f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp{target.suffix}")
     try:
         tmp.write_bytes(data)
         os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _ensure_local_gauge_file(target: Path, payload: bytes) -> None:
+    """Ensure ``target`` exists and matches ``payload`` byte-for-byte via atomic replacement."""
+    if target.is_file():
+        try:
+            existing = target.read_bytes()
+        except OSError:
+            existing = None
+        if existing is not None and sha256(existing).digest() == sha256(payload).digest():
+            return
+    _write_bytes_atomic(target, payload)
 
 
 def apply_index_query_norm_rope(
@@ -390,11 +423,11 @@ def fit_multidomain_gauges_from_doc_moments(
     device: torch.device | str = "cpu",
 ) -> tuple[dict[int, IsoIndexGauge], dict[int, IsoIndexMoments]]:
     """Merge per-document moments per domain, apply decoupled NoPE/RoPE blending, and fit gauges."""
-    from b12x.attention.isoindex._gauges import (
-        blend_domain_moments,
-        fit_centered_bures_gauge_from_moments,
-        merge_gauge_moments,
-    )
+    from .isoindex import b12x_isoindex_symbol
+
+    blend_domain_moments = b12x_isoindex_symbol("blend_domain_moments")
+    fit_centered_bures_gauge_from_moments = b12x_isoindex_symbol("fit_centered_bures_gauge_from_moments")
+    merge_gauge_moments = b12x_isoindex_symbol("merge_gauge_moments")
 
     gauges: dict[int, IsoIndexGauge] = {}
     final_moments: dict[int, IsoIndexMoments] = {}
@@ -409,10 +442,10 @@ def fit_multidomain_gauges_from_doc_moments(
         }
         if not dom_merged:
             raise ValueError(f"no calibration document moments collected for QSA layer {li}")
-        has_weighted_domain = any(
+        all_domains_weighted = bool(domain_weights) and all(
             float(domain_weights.get(dom, 0.0)) > 0.0 for dom in dom_merged
         )
-        nope_w = domain_weights if has_weighted_domain else None
+        nope_w = domain_weights if all_domains_weighted else None
         if rope_mode == "pool":
             rope_w = None
         elif rope_mode == "prose":
@@ -486,8 +519,9 @@ def _broadcast_bytes_from_rank0(payload: bytes | None, *, rank: int, group) -> b
 def _try_load_cached_gauge_bytes(path: Path, *, expected_layers: Iterable[int]) -> bytes | None:
     if not path.is_file():
         return None
-    from b12x.attention.isoindex._gauges import load_gauges
+    from .isoindex import b12x_isoindex_symbol
 
+    load_gauges = b12x_isoindex_symbol("load_gauges")
     try:
         load_gauges(path, expected_layers=expected_layers, device="cpu")
     except Exception:
@@ -531,7 +565,6 @@ def _run_export_time_calibration(
     progress=None,
 ) -> tuple[dict[int, dict[str, list[IsoIndexMoments]]], dict[str, int], dict[str, int]]:
     import torch
-    from b12x.attention.isoindex._gauges import compute_gauge_moments
     from b12x.preparation import autotune_effort as b12x_autotune_effort
     from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
     from ignition.components.readiness import ReadinessTimings
@@ -544,9 +577,12 @@ def _run_export_time_calibration(
     from .bootstrap import _decoder_collectives
     from .decoder import DecoderScratch, PreparedDecoder
     from .decoder_state import DecoderInputs, PreparedDecoderState
+    from .isoindex import b12x_isoindex_symbol
     from .sampling import DeviceRequestState
     from .state import HybridStatePool
     from .tuning import preparation_session
+
+    compute_gauge_moments = b12x_isoindex_symbol("compute_gauge_moments")
 
     g = manifest.geometry
     cal_context = (int(cal_max_doc_tokens) // CALIBRATION_PAGE_SIZE) * CALIBRATION_PAGE_SIZE
@@ -581,6 +617,12 @@ def _run_export_time_calibration(
         cal_sequence = None
         cal_timings = None
         try:
+            steering = getattr(weights, "steering", None)
+            steering_hex = None if steering is None else steering.sha256.hex()
+            expert_scale_compression = getattr(config, "expert_scale_compression", None)
+            online_mxfp8 = bool(getattr(config, "online_mxfp8", False))
+            online_mxfp8_scope = getattr(config, "online_mxfp8_scope", "all")
+            target_head_quantization = getattr(config, "target_head_quantization", None)
             with b12x_autotune_effort("off"):
                 cal_session = preparation_session(
                     compile_workers=1,
@@ -598,6 +640,33 @@ def _run_export_time_calibration(
                         "world_size": shard.world_size,
                         "shard_hyperconnections": config.shard_hyperconnections,
                         "force_moe_decode_a16": config.force_moe_decode_a16,
+                        **(
+                            {"moe_prefill_activation": config.moe_prefill_activation}
+                            if config.moe_prefill_activation is not None
+                            else {}
+                        ),
+                        **({"force_dense_a16": True} if config.force_dense_a16 else {}),
+                        **(
+                            {"expert_scale_compression": expert_scale_compression}
+                            if expert_scale_compression is not None
+                            else {}
+                        ),
+                        **({"online_mxfp8": True} if online_mxfp8 else {}),
+                        **(
+                            {"online_mxfp8_scope": online_mxfp8_scope}
+                            if online_mxfp8 and online_mxfp8_scope != "all"
+                            else {}
+                        ),
+                        **(
+                            {"steering_sidecar_sha256": steering_hex}
+                            if steering_hex is not None
+                            else {}
+                        ),
+                        **(
+                            {"target_head_quantization": target_head_quantization}
+                            if target_head_quantization is not None
+                            else {}
+                        ),
                         "isoindex_calibration": CALIBRATION_VERSION,
                     },
                     headroom_bytes=0,
@@ -873,7 +942,7 @@ def ensure_calibrated_gauges(
     seed: int = DEFAULT_RADEMACHER_SEED,
 ) -> tuple[Path, bool]:
     """Return a validated calibrated ``.safetensors`` gauge path, generating it during export on cache miss."""
-    from b12x.attention.isoindex._gauges import save_gauges
+    from .isoindex import b12x_isoindex_symbol
 
     g = manifest.geometry
     resolved_corpus = calibration_corpus_path() if corpus_path is None else Path(corpus_path).expanduser()
@@ -908,15 +977,14 @@ def ensure_calibrated_gauges(
     )
     cached_bytes = _broadcast_bytes_from_rank0(cached_bytes, rank=shard.rank, group=group)
     if cached_bytes is not None:
-        if shard.rank != 0 and not cache_path.is_file():
-            _write_bytes_atomic(cache_path, cached_bytes)
+        if shard.rank != 0:
+            _ensure_local_gauge_file(cache_path, cached_bytes)
         return cache_path, True
 
     if tiered_enabled:
         raise RuntimeError(
-            "export-time IsoIndex calibration cannot run eagerly with --tiered-moe-offload "
-            "when no cached gauge file exists; calibrate once without --tiered-moe-offload "
-            "to populate the gauge cache"
+            "export-time IsoIndex calibration cannot run eagerly with --enable-offload / --offload-only "
+            "when no cached gauge file exists; calibrate once without offload to populate the gauge cache"
         )
 
     docs = load_calibration_mix(resolved_corpus)
@@ -945,6 +1013,7 @@ def ensure_calibrated_gauges(
 
     saved_bytes: bytes | None = None
     if shard.rank == 0:
+        save_gauges = b12x_isoindex_symbol("save_gauges")
         gauges, _ = fit_multidomain_gauges_from_doc_moments(
             per_layer_dom_docs,
             qsa_layers=g.qsa_layers,
@@ -971,13 +1040,22 @@ def ensure_calibrated_gauges(
             "reg_frac": str(reg_frac),
             "seed": str(seed),
         }
-        save_gauges(gauges, cache_path, metadata=metadata)
-        saved_bytes = cache_path.read_bytes()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(
+            f".{cache_path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp{cache_path.suffix}"
+        )
+        try:
+            save_gauges(gauges, tmp_path, metadata=metadata)
+            saved_bytes = tmp_path.read_bytes()
+            os.replace(tmp_path, cache_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     saved_bytes = _broadcast_bytes_from_rank0(saved_bytes, rank=shard.rank, group=group)
     assert saved_bytes is not None
-    if shard.rank != 0 and not cache_path.is_file():
-        _write_bytes_atomic(cache_path, saved_bytes)
+    if shard.rank != 0:
+        _ensure_local_gauge_file(cache_path, saved_bytes)
     return cache_path, False
 
 

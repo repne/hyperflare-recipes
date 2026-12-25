@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Private paged QSA workloads with shared history and disjoint request suffixes."""
+"""Private paged QSA and IsoIndex workloads with shared history and disjoint request suffixes."""
 
 from contextlib import nullcontext
 
@@ -12,7 +12,7 @@ from ignition.preparation.scratch import planned_scratch
 from .resources import candidate_inputs
 
 
-_SMALL_VRAM_HISTORY_PAGES = 4096  # 256K tokens (64-tok pages) to bound autotune VRAM on <=36 GiB GPUs.
+_SMALL_VRAM_HISTORY_TOKENS = 256 * 1024  # Cap autotune history at 256K tokens on <=36 GiB GPUs.
 
 
 class QSABenchmarkInputs:
@@ -24,7 +24,7 @@ class QSABenchmarkInputs:
         device = dynamic["query"].device
         if max_history_pages is None and device.type == "cuda":
             if torch.cuda.get_device_properties(device).total_memory <= (36 << 30):
-                max_history_pages = _SMALL_VRAM_HISTORY_PAGES
+                max_history_pages = _SMALL_VRAM_HISTORY_TOKENS // caps.main_page_size
         bounds = [
             (caps.max_seq_len - width) // caps.main_page_size,
             caps.num_main_cache_pages - active * suffix_pages,
@@ -37,22 +37,45 @@ class QSABenchmarkInputs:
             raise ValueError("QSA benchmark page capacity cannot hold the active request intervals")
         pages = history_pages + active * suffix_pages
         history = history_pages * caps.main_page_size
-        shared = {"index_q_norm_weight", "index_k_norm_weight", "rope_cos", "rope_sin",
-                  "k_descale", "v_descale"}
+        is_isoindex = "isoindex_msb" in binding
+        shared = {
+            "index_q_norm_weight",
+            "index_k_norm_weight",
+            "rope_cos",
+            "rope_sin",
+            "k_descale",
+            "v_descale",
+            "gauge",
+            "tables",
+        }
+        paged = (
+            ("main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale")
+            if is_isoindex
+            else ("main_k_cache", "main_v_cache", "compressed_k_cache")
+        )
         self.binding = {}
         for name, value in binding.items():
-            if name in shared:
+            if name in shared or not isinstance(value, torch.Tensor):
                 self.binding[name] = value
             else:
-                shape = ((pages, *value.shape[1:]) if name in
-                         ("main_k_cache", "main_v_cache", "compressed_k_cache") else value.shape)
-                self.binding[name] = torch.empty_strided(shape, value.stride(),
-                                                       dtype=value.dtype, device=value.device)
-        self.dynamic = {name: torch.empty_strided(value.shape, value.stride(),
-                         dtype=value.dtype, device=value.device) for name, value in dynamic.items()}
-        device = dynamic["query"].device
-        generator = torch.Generator(device=device).manual_seed(530129)
-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring"):
+                shape = (pages, *value.shape[1:]) if name in paged else value.shape
+                self.binding[name] = torch.empty_strided(
+                    shape, value.stride(), dtype=value.dtype, device=value.device
+                )
+        self.dynamic = {
+            name: torch.empty_strided(
+                value.shape, value.stride(), dtype=value.dtype, device=value.device
+            )
+            for name, value in dynamic.items()
+            if isinstance(value, torch.Tensor)
+        }
+        generator = torch.Generator(device=device).manual_seed(530137 if is_isoindex else 530129)
+        randn_fields = (
+            ("main_k_cache", "main_v_cache", "raw_k_ring")
+            if is_isoindex
+            else ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring")
+        )
+        for name in randn_fields:
             value = self.binding[name]
             chunk = 256
             for start in range(0, value.shape[0], chunk):
@@ -60,6 +83,10 @@ class QSABenchmarkInputs:
                 part = value[start:stop]
                 part.copy_(torch.randn(part.shape, dtype=torch.bfloat16, device=device,
                                        generator=generator).to(value.dtype))
+        if is_isoindex:
+            self.binding["isoindex_msb"].random_(0, 256, generator=generator)
+            self.binding["isoindex_lsb"].random_(0, 256, generator=generator)
+            self.binding["isoindex_scale"].fill_(1.0)
         for name in ("query", "index_query", "raw_index_key"):
             self.dynamic[name].normal_(generator=generator)
         bounds = torch.arange(caps.max_batch + 1, device=device).clamp_max(active) * rows // active
@@ -74,6 +101,13 @@ class QSABenchmarkInputs:
         d["sequence_lengths"].copy_(torch.where(lengths > 0, history + lengths, 0))
         d["num_accepted_tokens"].copy_((lengths > 0).to(torch.int32))
         d["is_prefilling"].copy_(lengths > 1 + caps.max_speculative_tokens)
+        if "iso_request_ids" in d:
+            d["iso_request_ids"].copy_(requests)
+            d["iso_query_positions"].copy_(positions)
+            d["iso_sequence_lengths"][: caps.max_batch].copy_(d["sequence_lengths"])
+            d["iso_sequence_lengths"][caps.max_batch] = 0
+            d["iso_raw_state_slot_ids"].fill_(-1)
+            d["iso_raw_state_slot_ids"][:active].copy_(torch.arange(active, device=device))
         for name in ("main_block_table", "compressed_block_table"):
             table = self.binding[name]
             table.fill_(-1)
@@ -92,10 +126,22 @@ class QSABenchmarkInputs:
         rope_tags[:active, ring] = previous[:, None]
         self.binding["raw_interval_start_positions"].fill_(-1)
         self.binding["raw_interval_start_positions"][:active].fill_(history - 1)
-        self.seeds = {name: self.binding[name].clone() for name in
-            ("compressed_k_cache", "raw_k_ring", "raw_logical_positions",
-             "raw_rope_positions", "raw_interval_start_positions")}
-        self._private = tuple(value for name, value in self.binding.items() if name not in shared)
+        seed_fields = (
+            ("isoindex_msb", "isoindex_lsb", "isoindex_scale")
+            if is_isoindex
+            else ("compressed_k_cache",)
+        ) + (
+            "raw_k_ring",
+            "raw_logical_positions",
+            "raw_rope_positions",
+            "raw_interval_start_positions",
+        )
+        self.seeds = {name: self.binding[name].clone() for name in seed_fields}
+        self._private = tuple(
+            value
+            for name, value in self.binding.items()
+            if name not in shared and isinstance(value, torch.Tensor)
+        )
 
     @property
     def nbytes(self):

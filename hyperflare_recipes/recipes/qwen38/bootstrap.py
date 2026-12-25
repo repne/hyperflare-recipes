@@ -342,20 +342,16 @@ class PreparationConfig(BasePreparationConfig):
         if self.mtp and self.speculative_method in ("dflash2", "tether"):
             minimum_snapshot = active_recipe.speculative_methods[self.speculative_method].ranks[world_size].state_row_bytes
             if self.isoindex_enabled:
-                from .isoindex import _NON_MTP_SENTINEL
+                from .isoindex import isoindex_state_row_delta
 
-                base_snap = HybridStateLayout.build(
-                    speculative_tokens=7, world_size=world_size,
-                    draft_config=_NON_MTP_SENTINEL, geometry=self.geometry,
-                    page_size=64, position_axes=3, isoindex_lsb_bits=None,
-                ).row_bytes
-                iso_snap = HybridStateLayout.build(
-                    speculative_tokens=7, world_size=world_size,
-                    draft_config=_NON_MTP_SENTINEL, geometry=self.geometry,
-                    page_size=page_tokens, position_axes=self.isoindex_position_axes,
-                    isoindex_lsb_bits=self.isoindex_lsb_bits,
-                ).row_bytes
-                minimum_snapshot += iso_snap - base_snap
+                minimum_snapshot += isoindex_state_row_delta(
+                    world_size=world_size,
+                    lsb_bits=self.isoindex_lsb_bits,
+                    speculative_tokens=7,
+                    position_axes=self.isoindex_position_axes,
+                    include_classic_mtp_draft=False,
+                    geometry=self.geometry,
+                )
         else:
             minimum_snapshot = HybridStateLayout.build(
                 speculative_tokens=7 if self.mtp else 0,
@@ -1072,15 +1068,34 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         dflash_vocabulary_top_k=dflash_vocabulary_top_k,
     )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
+
+    def _close_collectives():
+        closed = set()
+        for runtime in (
+            prefill_collective,
+            hidden_gather_collective,
+            result_collective,
+            shortlist_gather_collective,
+            target_topk_gather_collective,
+            logprob_gather_collective,
+            qsa_decode_gather_collective,
+            qsa_prefill_gather_collective,
+            vocabulary_collective,
+            collective,
+        ):
+            if runtime is not None and id(runtime) not in closed and hasattr(runtime, "close"):
+                closed.add(id(runtime))
+                runtime.close()
+
     rotary = None
     if config.isoindex_enabled:
-        capability = torch.cuda.get_device_capability(device)
-        if capability not in ((12, 0), (12, 1)):
-            raise ValueError("--isoindex requires SM120/SM121 GPUs")
         from .isoindex import IsoIndexSidecar
         from .isoindex_calibration import ensure_calibrated_gauges
 
         try:
+            capability = torch.cuda.get_device_capability(device)
+            if capability not in ((12, 0), (12, 1)):
+                raise ValueError("--isoindex requires SM120/SM121 GPUs")
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)
             rotary = RotaryTables.allocate(text_config, config.context, device)
@@ -1116,6 +1131,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         except BaseException:
             tiered.close()
             export_table.close()
+            _close_collectives()
             raise
         weights = replace(
             weights,
@@ -1230,14 +1246,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     kv_heads=local_kv_heads,
                 )
             page_bytes = sum(
-                sum(
-                    getattr(value, name).nbytes
-                    for name in (
-                        IsoIndexQSAState.PAGE_FIELDS
-                        if isinstance(value, IsoIndexQSAState)
-                        else ("main_k_cache", "main_v_cache", "compressed_k_cache")
-                    )
-                )
+                sum(getattr(value, name).nbytes for name in value.PAGE_FIELDS)
                 for value in cache.values()
             )
             planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
@@ -1634,11 +1643,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 tokens_per_record=4 if name in ("compressed_k_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale") else 1,
             )
             for layer, value in (final_cache or cache).items()
-            for name in (
-                IsoIndexQSAState.PAGE_FIELDS
-                if isinstance(value, IsoIndexQSAState)
-                else ("main_k_cache", "main_v_cache", "compressed_k_cache")
-            )
+            for name in value.PAGE_FIELDS
         ]
         buffers["request_pending_token"] = requests.pending_token
         image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
@@ -1699,4 +1704,5 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         if grammar_delivery is not None:
             grammar_delivery.close()
         export_table.close()
+        _close_collectives()
         raise

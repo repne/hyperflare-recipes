@@ -182,13 +182,19 @@ coarse MSB planes (`8.50 B/tok/layer` including FP16 RMS scale) and 4-bit
 During preparation, IsoIndex automatically calibrates per-layer Mean-Centered
 Block Bures-Wasserstein dual gauges from the bundled multi-domain dataset
 (`hyperflare_recipes/recipes/qwen38/assets/isoindex_calibration_mix.jsonl.gz`,
-32 documents, 339,068 Qwen4 tokens) unless `--isoindex-calibration-dataset PATH`
-supplies a custom `.jsonl` or `.jsonl.gz` corpus. Calibrated gauges are
-validated and cached atomically as `isoindex_gauge_v1` `.safetensors` files
-under `<kernel_cache>/isoindex/`, keyed by checkpoint headers, config digest,
-and calibration corpus SHA-256. Custom datasets whose documents do not carry
-standard domain tags (`prose`, `code`, `chat_tools`, `math`, `multilingual`)
-fall back to sample-count pooling across all documents.
+32 documents, 341,120 raw Qwen4 tokens; 339,068 tokens after the 16,384-token
+per-document cap and 4-token group flooring applied during calibration) unless
+`--isoindex-calibration-dataset PATH` supplies a custom `.jsonl` or `.jsonl.gz`
+corpus. Calibrated gauges are validated and cached atomically as
+`isoindex_gauge_v1` `.safetensors` files under `<kernel_cache>/isoindex/`,
+keyed by checkpoint headers, config digest, and calibration corpus SHA-256.
+Custom datasets where every document carries one of the standard domain tags
+(`prose`, `code`, `chat_tools`, `math`, `multilingual`) use the default
+per-domain NoPE blend weights; datasets with untagged or custom-tagged
+documents fall back to sample-count pooling across all documents. Target weight
+identity (`--reuse-weights`) includes the IsoIndex mode (`2+4b` vs. `2+2b`) and
+calibration corpus digest (not the host file path), while `--isoindex-z` is
+deployment-scoped and reuses stored target weights.
 
 #### CLI options (`Qwen4Parameters`)
 
@@ -202,13 +208,12 @@ GPUs and 128-aligned checkpoint context and `--prefill-chunk`.
 | `--isoindex-calibration-dataset` | `PATH` | bundled mix | Custom `.jsonl` or `.jsonl.gz` calibration dataset (each line containing a `'text'` field and optional `'domain'` field) used for export-time gauge calibration and hashed into the gauge cache key. |
 | `--isoindex-z` | `Z` (`float > 0`) | `1.0` | Pass-1 Bachelier-Stein screening interval half-width `z` in `[mu_S - z * sigma_S, mu_S + z * sigma_S]`: larger `z` sends more boundary groups to Pass-2 LSB refinement for higher recall. |
 
-#### Paper presets
+#### Standard operating points
 
-The IsoIndex paper defines three operating points (`IsoBal`, `IsoAcc`,
-`IsoFast`) over `(precision, z)`. Each maps directly to the orthogonal CLI
-flags above:
+Three reference operating points (`IsoBal`, `IsoAcc`, `IsoFast`) map directly
+to the orthogonal `(precision, z)` CLI flags:
 
-| Paper Preset | Precision (`lsb_bits`) | `z` | 10-Layer Indexer Footprint | CLI Invocation |
+| Profile | Precision (`lsb_bits`) | `z` | 10-Layer Indexer Footprint | CLI Invocation |
 |---|---|---:|---:|---|
 | `IsoBal` (default) | `int6` (`2+4b`, `lsb_bits=4`) | `1.0` | `245.0 B/tok` (`-61.7%` vs. BF16 QSA) | `--isoindex` |
 | `IsoAcc` | `int6` (`2+4b`, `lsb_bits=4`) | `1.5` | `245.0 B/tok` (`-61.7%` vs. BF16 QSA) | `--isoindex --isoindex-z 1.5` |
@@ -219,8 +224,8 @@ flags above:
 Pass 1 scores every 4-token key group from the 2-bit MSB plane alone and splits
 groups into `Certain` (admitted directly into top-K without reading LSB
 planes), `Pruned` (discarded immediately), and `Survivors` (refined in Pass 2
-from the LSB plane). Reference sensitivity from the IsoIndex paper's 256K
-GovReport ablation (`int6` / `2+4b`, 512-group / 2,048-token budget):
+from the LSB plane). Reference screening sensitivity on 256K GovReport
+(`int6` / `2+4b`, 512-group / 2,048-token budget):
 
 | `z` | Survivors (`%` refined in Pass 2) | `Recall@512` (`%`) | `Certain` Budget (`%`) | `Certain` Precision (`%`) |
 |---:|---:|---:|---:|---:|
@@ -242,8 +247,9 @@ compiled `TP=1` `32K–256K` `NIAH-S`/`NIAH-MV`/`RULER-VT` (`59/60` checks vs.
 `58/60` baseline), and `TP=1` `scored_prefill4096` (`compile_decoder=False`)
 teacher-forced perplexity across `655,352` held-out tokens (`ΔPPL = -0.0528%`
 for `int6`, `-0.0222%` for `int4` at `pos >= 4,096`). End-to-end
-`ignition export` / `flare run` serving, `TP=2 MTP-5`, `TP=4`, multimodal
-(`language_model_only=False`), and `z != 1.0` sweeps remain unrun.
+`ignition export` / `flare run` serving, `TP=2 MTP-5`, `TP=4`, DFlash2 and
+Tether speculation with `--isoindex`, multimodal (`language_model_only=False`),
+and `z != 1.0` sweeps remain unrun.
 
 ### Qwen4 Tether on one GPU
 

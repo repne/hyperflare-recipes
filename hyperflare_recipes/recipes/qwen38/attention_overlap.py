@@ -7,8 +7,7 @@ import itertools
 import weakref
 
 import torch
-from b12x.attention import isoindex as b12x_isoindex, qsa
-from b12x.attention.isoindex._gauges import IsoIndexGauge
+from b12x.attention import qsa
 
 from hyperflare_recipes.components.linear import (
     _parallel_mx_projections,
@@ -17,6 +16,12 @@ from hyperflare_recipes.components.linear import (
     pack_persistent_flags,
 )
 from ignition.preparation.tuning import register_finalizer
+
+from .isoindex import (
+    b12x_isoindex_module,
+    bind_qsa_plan,
+    unpack_isoindex_binding_kwargs as _unpack_isoindex_binding_kwargs,
+)
 
 _CONTEXTS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
@@ -34,29 +39,6 @@ _DYNAMIC_FIELDS = ("query", "index_query", "raw_index_key", "request_ids", "quer
 _ISOINDEX_SENTINEL_DYNAMIC_FIELDS = (
     "iso_request_ids", "iso_query_positions", "iso_sequence_lengths", "iso_raw_state_slot_ids",
 )
-
-
-def _unpack_isoindex_binding_kwargs(flat: dict, lsb_bits: int) -> dict:
-    """Reassemble validated IsoIndexGauge and IsoIndexTables from explicit tensor operands."""
-    out = dict(flat)
-    gauge = IsoIndexGauge.from_validated(
-        mu_k_nope=out.pop("gauge_mu_k_nope"),
-        gq_rope=out.pop("gauge_gq_rope"),
-        gk_rope=out.pop("gauge_gk_rope"),
-        GQ_nope=out.pop("gauge_GQ_nope"),
-        GK_nope=out.pop("gauge_GK_nope"),
-        rad128=out.pop("gauge_rad128"),
-    )
-    tables = b12x_isoindex.IsoIndexTables(
-        lsb_bits=lsb_bits,
-        lut=out.pop("tables_lut"),
-        sub_thresh=out.pop("tables_sub_thresh"),
-        dummy_f32=out.pop("tables_dummy_f32"),
-        dummy_i64=out.pop("tables_dummy_i64"),
-    )
-    out["gauge"] = gauge
-    out["tables"] = tables
-    return out
 
 
 @torch.library.custom_op("flare::parallel_qsa", mutates_args=("writes", "workspace"))
@@ -101,19 +83,16 @@ class FunctionalQSA:
         bindings = dict(zip(self.read_names, reads[:count], strict=True))
         bindings.update(zip(self.mutable_fields, writes, strict=True))
         dynamic = dict(zip(self.dynamic_fields, reads[count:], strict=True))
-        if self.is_isoindex:
-            binding = b12x_isoindex.bind(
-                self.plan,
-                scratch=workspace,
-                **_unpack_isoindex_binding_kwargs(bindings, self.isoindex_lsb_bits),
-            )
-            b12x_isoindex.run(
-                binding, **dynamic, selection_only=self.selection_only, cache_only=self.cache_only
-            )
-            return
-        binding = qsa.bind(self.plan, scratch=workspace, **bindings)
-        qsa.run(binding, **dynamic,
-                selection_only=self.selection_only, cache_only=self.cache_only)
+        binding = bind_qsa_plan(
+            self.plan,
+            scratch=workspace,
+            kwargs=bindings,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
+        runner = b12x_isoindex_module() if self.is_isoindex else qsa
+        runner.run(
+            binding, **dynamic, selection_only=self.selection_only, cache_only=self.cache_only
+        )
 
 
 class ConcurrentAttention:
@@ -230,16 +209,13 @@ class ConcurrentAttention:
         # Compiled metadata can be materialized after the projection-stream fork.
         self.stream.wait_stream(torch.cuda.current_stream(workspace.device))
         self.ready.record(self.stream)
-        if self.is_isoindex:
-            binding = b12x_isoindex.bind(
-                self.attention.plan,
-                scratch=workspace,
-                **_unpack_isoindex_binding_kwargs(bindings, self.isoindex_lsb_bits),
-                selection_stream=self.stream,
-                selection_done=self.done,
-            )
-            b12x_isoindex.run(binding, **dynamic_map, index_ready=self.ready)
-            return
-        binding = qsa.bind(self.attention.plan, scratch=workspace, **bindings,
-                           selection_stream=self.stream, selection_done=self.done)
-        qsa.run(binding, **dynamic_map, index_ready=self.ready)
+        binding = bind_qsa_plan(
+            self.attention.plan,
+            scratch=workspace,
+            kwargs=bindings,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+            selection_stream=self.stream,
+            selection_done=self.done,
+        )
+        runner = b12x_isoindex_module() if self.is_isoindex else qsa
+        runner.run(binding, **dynamic_map, index_ready=self.ready)
