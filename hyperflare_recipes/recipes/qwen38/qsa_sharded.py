@@ -214,7 +214,7 @@ def _prepare_group_inputs_kernel(
             tl.store(IsoSeqLengths + b_offs, local_seq_tokens, mask=b_mask)
             tl.store(
                 IsoSeqLengths + b_offs + BATCH,
-                tl.zeros_like(b_offs, dtype=tl.int32),
+                tl.zeros_like(local_seq_tokens),
                 mask=(b_offs == 0),
             )
 
