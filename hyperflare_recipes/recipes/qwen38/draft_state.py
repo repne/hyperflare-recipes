@@ -22,7 +22,8 @@ def _pack_draft_metadata(Slots, Lengths, Starts, TokenIds, token_stride, Hidden,
                          RawSlots, SequenceLengths, QueryStartLoc, NumAccepted, IsPrefilling, MainTable, CompressedTable,
                          SlotMapping, OutputIndices, source_tokens, table_rows, table_stride,
                          ROWS: tl.constexpr, ROWS_P2: tl.constexpr, CAPACITY: tl.constexpr, PAGES: tl.constexpr,
-                         HIDDEN: tl.constexpr, CHUNK: tl.constexpr, PAGE_BLOCK: tl.constexpr):
+                         HIDDEN: tl.constexpr, CHUNK: tl.constexpr, PAGE_BLOCK: tl.constexpr,
+                         PAGE_SIZE: tl.constexpr = 64):
     token, chunk = tl.program_id(0), tl.program_id(1)
     rows = tl.arange(0, ROWS_P2)
     lengths = tl.load(Lengths + rows, rows < ROWS, other=0)
@@ -56,12 +57,12 @@ def _pack_draft_metadata(Slots, Lengths, Starts, TokenIds, token_stride, Hidden,
         axes = tl.arange(0, 4)
         rope = tl.load(Rope + source * rope_row_stride + axes * rope_column_stride, axes < 3)
         tl.store(RopePositions + token * 3 + axes, tl.where(active, rope, -1), axes < 3)
-        page_index = tl.where(logical < 0, -((63 - logical) // 64), logical // 64)
+        page_index = tl.where(logical < 0, -(((PAGE_SIZE - 1) - logical) // PAGE_SIZE), logical // PAGE_SIZE)
         page_index = tl.minimum(tl.maximum(page_index, 0), PAGES - 1)
         page = tl.load(Tables + row_table + page_index).to(tl.int64)
-        offset = logical - (logical // 64) * 64
-        offset = tl.where(offset < 0, offset + 64, offset)
-        tl.store(SlotMapping + token, tl.where(active, page * 64 + offset, -1))
+        offset = logical - (logical // PAGE_SIZE) * PAGE_SIZE
+        offset = tl.where(offset < 0, offset + PAGE_SIZE, offset)
+        tl.store(SlotMapping + token, tl.where(active, page * PAGE_SIZE + offset, -1))
         if token < ROWS:
             own_length = tl.load(Lengths + token)
             own_end = tl.sum(tl.where(rows == token, ends, 0), 0)
@@ -81,12 +82,13 @@ DRAFT_RAW_FIELDS = ("raw_k_ring", "raw_logical_positions", "raw_rope_positions",
 class DraftMetadata:
     """Caller-owned feedback rows and QSA metadata for one prepared MTP shape."""
 
-    def __init__(self, *, tokens, rows, context, device, hidden=None, residual_width: int | None = None):
-        self.tokens, self.rows, self.context, self.device = tokens, rows, context, device
+    def __init__(self, *, tokens, rows, context, device, hidden=None, residual_width: int | None = None,
+                 page_size: int = 64):
+        self.tokens, self.rows, self.context, self.device, self.page_size = tokens, rows, context, device, page_size
         self.residual_width = (
             hidden.shape[1] if hidden is not None else (HIDDEN if residual_width is None else residual_width)
         )
-        self.qsa = QSAMetadata.allocate(tokens=tokens, batch=rows, context=context, device=device)
+        self.qsa = QSAMetadata.allocate(tokens=tokens, batch=rows, context=context, device=device, page_size=page_size)
         self.token_ids = torch.zeros(tokens, dtype=torch.int64, device=device)
         self.hidden = (torch.zeros((tokens, self.residual_width), dtype=torch.bfloat16, device=device)
                        if hidden is None else hidden)
@@ -128,15 +130,15 @@ class DraftMetadata:
         safe_slots = slots.long().clamp(0, tables.shape[0] - 1)
         m.main_block_table.copy_(tables[safe_slots])
         m.compressed_block_table.copy_(m.main_block_table)
-        page = m.main_block_table[row, (logical // 64).clamp(0, tables.shape[1] - 1)]
-        m.slot_mapping.copy_(torch.where(active, page.long() * 64 + logical % 64, -1))
+        page = m.main_block_table[row, (logical // self.page_size).clamp(0, tables.shape[1] - 1)]
+        m.slot_mapping.copy_(torch.where(active, page.long() * self.page_size + logical % self.page_size, -1))
         self.output_indices.copy_((ends - 1).clamp_min(0))
 
     def set(self, slots, lengths, starts, token_ids, hidden, rope, tables, *, capacity):
         """Pack fixed-stride source rows into b12x's dense request intervals in one launch."""
         if self.token_ids is None:
             local = DraftMetadata(tokens=self.tokens, rows=self.rows, context=self.context, device=self.device,
-                                  residual_width=self.residual_width)
+                                  residual_width=self.residual_width, page_size=self.page_size)
             local.set(slots, lengths, starts, token_ids, hidden, rope, tables, capacity=capacity)
             return local
         if not self.token_ids.is_cuda:
@@ -154,7 +156,7 @@ class DraftMetadata:
                 m.num_accepted_tokens, m.is_prefilling, m.main_block_table, m.compressed_block_table, m.slot_mapping,
                 self.output_indices, token_ids.numel(), tables.shape[0], tables.stride(0), self.rows,
                 triton.next_power_of_2(self.rows), capacity, pages, width, HIDDEN_CHUNK,
-                triton.next_power_of_2(triton.cdiv(pages, chunks)))
+                triton.next_power_of_2(triton.cdiv(pages, chunks)), self.page_size)
         grid = (self.tokens, chunks, 1)
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
             torch.library.wrap_triton(_pack_draft_metadata)[grid](*args, num_warps=4)

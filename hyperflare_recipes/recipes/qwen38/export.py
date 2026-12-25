@@ -10,5 +10,24 @@ from ignition.preparation.disposable import storage_ranges
 def disposable_ranges(*, cache):
     values = []
     for state in cache.values():
-        values.extend((state.main_k_cache, state.main_v_cache, state.compressed_k_cache, state.raw_k_ring))
+        if hasattr(state, "isoindex_msb"):
+            values.extend(
+                (
+                    state.main_k_cache,
+                    state.main_v_cache,
+                    state.isoindex_msb,
+                    state.isoindex_lsb,
+                    state.isoindex_scale,
+                    state.raw_k_ring,
+                )
+            )
+        else:
+            values.extend(
+                (
+                    state.main_k_cache,
+                    state.main_v_cache,
+                    state.compressed_k_cache,
+                    state.raw_k_ring,
+                )
+            )
     return storage_ranges(values)

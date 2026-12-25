@@ -107,6 +107,7 @@ class ModelWeights:
     steering: SteeringSidecar | None = None
     lm_head: object | None = None
     dense_activation_mode: str = "auto"
+    isoindex: object | None = None
 
     @property
     def target_lm_head(self):
@@ -124,7 +125,11 @@ class ModelWeights:
              steering_sidecar: str | None = None,
              online_mxfp8: bool = False,
              target_head_quantization: str | None = None,
-             language_model_only: bool = False) -> ModelWeights:
+             language_model_only: bool = False,
+             isoindex_mode: str | None = None,
+             isoindex_gauges: str | None = None,
+             isoindex_identity_gauge: bool = False,
+             isoindex_z: float = 1.0) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -139,6 +144,8 @@ class ModelWeights:
         if expert_scale_compression is not None:
             if capability not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")
+        if isoindex_mode is not None and capability not in ((12, 0), (12, 1)):
+            raise ValueError("isoindex requires SM120/121 GPUs")
         free_bytes, _ = device_memory_info(device)
         excluded = excluded_weight_components(language_model_only=language_model_only)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
@@ -261,9 +268,23 @@ class ModelWeights:
         steering = None if steering_sidecar is None else SteeringSidecar.load(
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
         )
+        isoindex_sidecar = None
+        if isoindex_mode is not None:
+            from .isoindex import IsoIndexSidecar, lsb_bits_for_mode
+
+            lsb_bits = lsb_bits_for_mode(isoindex_mode)
+            assert lsb_bits is not None
+            isoindex_sidecar = IsoIndexSidecar.load(
+                lsb_bits=lsb_bits,
+                z_param=isoindex_z,
+                device=device,
+                qsa_layers=g.qsa_layers,
+                gauges_path=isoindex_gauges,
+                identity_gauge=isoindex_identity_gauge,
+            )
         return cls(tree, tuple(layers), vision,
                    allocated_tensor_bytes(device) - before, shard, g, steering, packed_head,
-                   "a16" if force_dense_a16 else "auto")
+                   "a16" if force_dense_a16 else "auto", isoindex_sidecar)
 
 
 @dataclass(frozen=True)
@@ -536,19 +557,36 @@ def _split_prefill_metadata(gdn, qsa, half: int):
     )
     seq_len_a = torch.where(active_a, qsa.sequence_lengths - len_b, 0).to(torch.int32)
     seq_len_b = torch.where(active_b, qsa.sequence_lengths, 0).to(torch.int32)
+    raw_slots_a = torch.where(active_a, qsa.raw_state_slot_ids, -1)
+    raw_slots_b = torch.where(active_b, qsa.raw_state_slot_ids, -1)
+    if qsa.iso_request_ids is not None:
+        iso_a = (
+            qsa.iso_request_ids[:half],
+            qsa.iso_query_positions[:half],
+            torch.where(cu_mask, 0, seq_len_a).to(torch.int32),
+            torch.where(cu_mask, -1, raw_slots_a).to(torch.int64),
+        )
+        iso_b = (
+            qsa.iso_request_ids[half:],
+            qsa.iso_query_positions[half:],
+            torch.where(cu_mask, 0, seq_len_b).to(torch.int32),
+            torch.where(cu_mask, -1, raw_slots_b).to(torch.int64),
+        )
+    else:
+        iso_a = iso_b = (None, None, None, None)
     qsa_a = QSAMetadata(
         qsa.main_block_table, qsa.compressed_block_table,
-        torch.where(active_a, qsa.raw_state_slot_ids, -1),
+        raw_slots_a,
         qsa.request_ids[:half], qsa.query_positions[:half], qsa.rope_positions[:half],
         seq_len_a, cu_a, qsa.num_accepted_tokens, qsa.is_prefilling & active_a,
-        qsa.slot_mapping[:half],
+        qsa.slot_mapping[:half], *iso_a,
     )
     qsa_b = QSAMetadata(
         qsa.main_block_table, qsa.compressed_block_table,
-        torch.where(active_b, qsa.raw_state_slot_ids, -1),
+        raw_slots_b,
         qsa.request_ids[half:], qsa.query_positions[half:], qsa.rope_positions[half:],
         seq_len_b, cu_b, one_i32, qsa.is_prefilling & active_b,
-        qsa.slot_mapping[half:],
+        qsa.slot_mapping[half:], *iso_b,
     )
     return gdn_a, gdn_b, qsa_a, qsa_b
 
@@ -894,10 +932,14 @@ class PreparedDecoder:
             layer_scratch = scratch.rows(half, state.rows)
             shard_scratch = scratch.rows(self.shard_tokens, state.rows) if self.row_shard_dma else None
             layer_gdn_meta = DeltaMetadata.allocate(state.rows, scratch.hidden.device)
+            layout = getattr(getattr(state, "pool", None), "layout", None)
+            page_size = getattr(layout, "page_size", 64)
             layer_qsa_meta = QSAMetadata.allocate(
                 tokens=half, batch=state.rows,
-                context=state.qsa.main_block_table.shape[1] * 64,
+                context=state.qsa.main_block_table.shape[1] * page_size,
                 device=scratch.hidden.device,
+                page_size=page_size,
+                isoindex=getattr(layout, "isoindex_lsb_bits", None) is not None,
             )
         else:
             layer_scratch = scratch
@@ -1050,6 +1092,16 @@ class PreparedDecoder:
                 self.shard_tokens if (layer_sharded and att_mxfp8_ba_buffers is not None) else None
             )
             ba_shard_cols = ba_full_cols if ba_shard_tokens is not None else None
+            iso_sidecar = getattr(weights, "isoindex", None)
+            iso_kwargs = (
+                dict(
+                    isoindex_gauge=iso_sidecar.layers[index],
+                    isoindex_tables=iso_sidecar.tables,
+                    isoindex_z=iso_sidecar.z_param,
+                )
+                if is_qsa and iso_sidecar is not None and hasattr(qsa_states[index], "isoindex_msb")
+                else {}
+            )
             if is_cache_only:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -1057,7 +1109,7 @@ class PreparedDecoder:
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     cache_only=True, shard=shard, coordinator=coordinator,
                     input_encoded=layer_input_encoded,
-                    dense_activation_mode=dense_activation_mode)
+                    dense_activation_mode=dense_activation_mode, **iso_kwargs)
             elif is_qsa:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -1066,7 +1118,7 @@ class PreparedDecoder:
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
                     input_encoded=layer_input_encoded,
-                    dense_activation_mode=dense_activation_mode)
+                    dense_activation_mode=dense_activation_mode, **iso_kwargs)
             else:
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
                     layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
@@ -2018,7 +2070,12 @@ class PreparedDecoder:
                 attention(attn_a_full, qsa_a, input_encoded_bases=bases_a)
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
+                    cache_anchor = (
+                        attention.state.isoindex_msb
+                        if getattr(attention, "isoindex_enabled", False)
+                        else attention.state.compressed_k_cache
+                    )
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, cache_anchor)
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
@@ -2034,8 +2091,13 @@ class PreparedDecoder:
                 attn_b_full = cr_ag_1.finish(p_ag_b, mixed_b_sh)
                 bases_b, _ = self._unpack_att_full(index, attn_b_full)
                 attention(attn_b_full, qsa_b, input_encoded_bases=bases_b)
+                cache_anchor = (
+                    attention.state.isoindex_msb
+                    if getattr(attention, "isoindex_enabled", False)
+                    else attention.state.compressed_k_cache
+                )
                 self._finish_sharded_context_capture(
-                    capture, sharded_ctx_slots, dependencies=(attn_b_full, attention.state.compressed_k_cache),
+                    capture, sharded_ctx_slots, dependencies=(attn_b_full, cache_anchor),
                 )
                 return residual, None
 
@@ -2412,7 +2474,12 @@ class PreparedDecoder:
                 mixed_a, _ = attn_hc.mix_runtime(res_a, norm_a)
                 attention(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
+                    cache_anchor = (
+                        attention.state.isoindex_msb
+                        if getattr(attention, "isoindex_enabled", False)
+                        else attention.state.compressed_k_cache
+                    )
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, cache_anchor)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer(capture, index - 1, res_a, res_b)

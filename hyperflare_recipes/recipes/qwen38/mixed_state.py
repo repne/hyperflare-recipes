@@ -218,10 +218,14 @@ class PreparedMixedState:
         self.packing, self.prompt, self.decode = packing, prompt, decode
         self.inputs, self.requests, self.pool = packing.inputs, prompt.requests, prompt.pool
         self.tokens, self.rows, self.mode = packing.tokens, packing.batch, "prefill"
+        layout = getattr(self.pool, "layout", None)
+        self.page_size = getattr(layout, "page_size", 64)
+        self.has_isoindex = getattr(layout, "isoindex_lsb_bits", None) is not None
         device = self.inputs.token_ids.device
         self.gdn = DeltaMetadata.allocate(self.rows, device)
         self.qsa = QSAMetadata.allocate(tokens=self.tokens, batch=self.rows,
-            context=self.inputs.page_tables.shape[1] * 64, device=device)
+            context=self.inputs.page_tables.shape[1] * self.page_size, device=device,
+            page_size=self.page_size, isoindex=self.has_isoindex)
         self.qsa = replace(self.qsa, compressed_block_table=self.qsa.main_block_table)
         self.token_ids = torch.full((self.tokens,), 248044, dtype=torch.int64, device=device)
         self.ple = PLEMetadata(self.token_ids, self.gdn.query_start_loc,
@@ -290,9 +294,18 @@ class PreparedMixedState:
         rope = qsa_tokens("rope_positions").masked_fill(~valid[:, None], -1)
         mapping = qsa_tokens("slot_mapping").masked_fill(~valid, -1)
         table = qsa_rows("main_block_table")
-        qsa = QSAMetadata(table, table, qsa_rows("raw_state_slot_ids"), request_ids, positions, rope,
-            qsa_rows("sequence_lengths"), m.cu, qsa_rows("num_accepted_tokens"),
-            qsa_rows("is_prefilling"), mapping)
+        raw_slots = qsa_rows("raw_state_slot_ids")
+        seq_lengths = qsa_rows("sequence_lengths")
+        if self.has_isoindex:
+            iso_req = torch.where(valid, m.row_ids, self.rows)
+            iso_pos = torch.where(valid, positions, 0)
+            iso_seq = torch.cat((seq_lengths, torch.zeros((1,), dtype=torch.int32, device=seq_lengths.device)))
+            iso_raw = torch.cat((raw_slots, torch.full((1,), -1, dtype=torch.int64, device=raw_slots.device)))
+        else:
+            iso_req = iso_pos = iso_seq = iso_raw = None
+        qsa = QSAMetadata(table, table, raw_slots, request_ids, positions, rope,
+            seq_lengths, m.cu, qsa_rows("num_accepted_tokens"),
+            qsa_rows("is_prefilling"), mapping, iso_req, iso_pos, iso_seq, iso_raw)
         def partitions(prompt_metadata, decode_metadata):
             parts = (FunctionalStatePartition("prefill", prompt_metadata, m.prompt_indices, m.prompt_valid),
                      FunctionalStatePartition("decode", decode_metadata, m.decode_indices, m.decode_valid))

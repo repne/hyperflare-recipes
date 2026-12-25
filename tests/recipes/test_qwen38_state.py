@@ -584,6 +584,7 @@ def test_transfer_sm120_ptx_compilation_emits_evict_first():
         "OP_BLOCK": 16,
         "LIVE": 4,
         "EXCLUDED": (),
+        "PAGE_SIZE": 64,
     }
     compiled = triton_compile(
         ASTSource(fn=state_mod._transfer, signature=signature, constexprs=constexprs),

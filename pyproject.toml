@@ -15,6 +15,7 @@ license-files = [
     "hyperflare_recipes/components/mega_attention_kernel/NOTICE.upstream",
     "hyperflare_recipes/components/megamoe_kernel/LICENSE.vllm",
     "hyperflare_recipes/recipes/deepseek41/assets/LICENSE",
+    "hyperflare_recipes/recipes/qwen38/assets/ISOINDEX_CALIBRATION_LICENSES.md",
 ]
 requires-python = ">=3.12,<3.13"
 dependencies = [

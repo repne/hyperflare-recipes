@@ -81,12 +81,12 @@ class DecoderInputs:
 
     @classmethod
     def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4,
-                 steering: bool = False, vision: bool = True):
+                 steering: bool = False, vision: bool = True, page_size: int = 64):
         if capacity not in BATCH_CAPACITIES:
             raise ValueError("decoder request capacity must be a power of two through 64")
-        if (type(context) is not int or type(tokens) is not int
-                or context <= 0 or context % 64 or tokens <= 0):
-            raise ValueError("decoder capacities require positive tokens and a 64-aligned context")
+        if (type(context) is not int or type(tokens) is not int or type(page_size) is not int
+                or page_size <= 0 or context <= 0 or context % page_size or tokens <= 0):
+            raise ValueError(f"decoder capacities require positive tokens and a {page_size}-aligned context")
         return cls(torch.zeros((capacity, 8), dtype=torch.int64, device=device),
             torch.full((capacity,), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int64, device=device),
@@ -94,7 +94,7 @@ class DecoderInputs:
             torch.zeros(capacity, dtype=torch.int32, device=device),
             torch.full((tokens,), 248044, dtype=torch.int64, device=device),
             torch.zeros((tokens, 3), dtype=torch.int64, device=device) if vision else None,
-            torch.full((capacity, context // 64), -1, dtype=torch.int32, device=device),
+            torch.full((capacity, context // page_size), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
             torch.full((tokens,), -1, dtype=torch.int32, device=device) if vision else None,
             torch.full((1,), -1, dtype=torch.int32, device=device),
@@ -115,9 +115,11 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
               Cu, ConvSlots, Fresh, StateIndices, Initial, Final, Checkpoint, Offset,
               NumSeqs, NumTokens, RequestIds, QueryPositions, Rope, SequenceLengths,
               SlotMapping, PhysicalPages, PackedPages, IsPrefilling, StateRows, RawSlots,
+              IsoRequestIds, IsoQueryPositions, IsoSequenceLengths, IsoRawSlots,
               ROWS: tl.constexpr, TOKENS: tl.constexpr, PAGES: tl.constexpr,
               DELTA_STRIDE: tl.constexpr, PREFILL: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
-              HAS_INPUT_ROPE: tl.constexpr = True):
+              HAS_INPUT_ROPE: tl.constexpr = True, PAGE_SIZE: tl.constexpr = 64,
+              HAS_ISOINDEX: tl.constexpr = False):
     row = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
     live = tl.minimum(tl.load(Live), ROWS)
@@ -137,15 +139,23 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
         tl.store(Cu + ROWS, total)
         tl.store(NumTokens, total)
         tl.store(NumSeqs, live)
+        if HAS_ISOINDEX:
+            tl.store(IsoSequenceLengths + ROWS, 0)
+            tl.store(IsoRawSlots + ROWS, -1)
     tl.store(ConvSlots + row, model_slot)
-    tl.store(RawSlots + row, tl.where(valid, slot + 1, -1))
+    raw_slot_val = tl.where(valid, slot + 1, -1)
+    tl.store(RawSlots + row, raw_slot_val)
     tl.store(Fresh + row, valid & (position == 0))
     tl.store(StateIndices + row, tl.where(valid, model_slot, 0))
     tl.store(Initial + row, tl.where(valid & (position > 0), model_slot, 0))
     tl.store(Final + row, tl.where(valid, model_slot, 0))
     tl.store(Checkpoint + row, 0)
     tl.store(Offset + row, 0)
-    tl.store(SequenceLengths + row, tl.where(valid, end, 0))
+    seq_len_val = tl.where(valid, end, 0)
+    tl.store(SequenceLengths + row, seq_len_val)
+    if HAS_ISOINDEX:
+        tl.store(IsoSequenceLengths + row, seq_len_val)
+        tl.store(IsoRawSlots + row, raw_slot_val)
     tl.store(IsPrefilling + row, PREFILL & valid)
     if not PREFILL:
         tl.store(Tokens + begin, tl.load(Pending + row), valid)
@@ -155,10 +165,13 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
         index = begin + local
         mask = valid & (local < length) & (index < TOKENS)
         logical = position + local
-        page = tl.load(PhysicalPages + slot * PAGES + logical // 64, mask, other=-1)
+        page = tl.load(PhysicalPages + slot * PAGES + logical // PAGE_SIZE, mask, other=-1)
         tl.store(RequestIds + index, row, mask)
         tl.store(QueryPositions + index, logical, mask)
-        tl.store(SlotMapping + index, page * 64 + logical % 64, mask)
+        if HAS_ISOINDEX:
+            tl.store(IsoRequestIds + index, row, mask)
+            tl.store(IsoQueryPositions + index, logical, mask)
+        tl.store(SlotMapping + index, page * PAGE_SIZE + logical % PAGE_SIZE, mask)
         for axis in tl.static_range(3):
             rope = (
                 tl.load(InputRope + index * 3 + axis, mask, other=0)
@@ -285,21 +298,27 @@ class PreparedDecoderState:
         self.inputs, self.requests, self.pool = inputs, requests, pool
         self.tokens, self.rows, self.mode = tokens, rows, mode
         self.maintain_draft_state = maintain_draft_state
+        layout = getattr(pool, "layout", None)
+        self.page_size = getattr(layout, "page_size", 64)
+        self.has_isoindex = getattr(layout, "isoindex_lsb_bits", None) is not None
         device = inputs.token_ids.device
         self.gdn = DeltaMetadata.allocate(rows, device)
         self.qsa = QSAMetadata.allocate(tokens=tokens, batch=rows,
-            context=inputs.page_tables.shape[1] * 64, device=device)
+            context=inputs.page_tables.shape[1] * self.page_size, device=device,
+            page_size=self.page_size, isoindex=self.has_isoindex)
         self.qsa = QSAMetadata(self.qsa.main_block_table, self.qsa.main_block_table,
             self.qsa.raw_state_slot_ids, self.qsa.request_ids, self.qsa.query_positions,
             self.qsa.rope_positions, self.qsa.sequence_lengths, self.gdn.query_start_loc,
-            self.gdn.accepted_tokens, self.qsa.is_prefilling, self.qsa.slot_mapping)
+            self.gdn.accepted_tokens, self.qsa.is_prefilling, self.qsa.slot_mapping,
+            self.qsa.iso_request_ids, self.qsa.iso_query_positions,
+            self.qsa.iso_sequence_lengths, self.qsa.iso_raw_state_slot_ids)
         self.token_state = PreparedTokenState(requests, inputs.token_ids[:tokens], self.gdn.query_start_loc,
             inputs.row_slot_ids[:rows], inputs.row_generations[:rows], inputs.live_rows, history=requests.ple_history, history_pad_id=248044)
         self.token_state.prepare()
         self._validate = compile_kernel(_validate,
             (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows, inputs.query_lengths,
              requests.generation, requests.status, requests.error_code, requests.pending_token,
-             requests.consumed_tokens, rows, tokens, inputs.page_tables.shape[1] * 64,
+             requests.consumed_tokens, rows, tokens, inputs.page_tables.shape[1] * self.page_size,
              requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity), (requests.capacity, 1, 1))
         self.ple = PLEMetadata(inputs.token_ids[:tokens], self.gdn.query_start_loc,
             self.token_state.history, self.gdn.convolution_slots, self.gdn.fresh,
@@ -313,8 +332,12 @@ class PreparedDecoderState:
             g.final_state_indices, g.checkpoint_state_indices, g.checkpoint_offsets, g.num_seqs, g.num_tokens,
             q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths, q.slot_mapping,
             inputs.page_tables, q.main_block_table, q.is_prefilling, inputs.request_state_rows, q.raw_state_slot_ids,
+            q.iso_request_ids if self.has_isoindex else q.request_ids,
+            q.iso_query_positions if self.has_isoindex else q.query_positions,
+            q.iso_sequence_lengths if self.has_isoindex else q.sequence_lengths,
+            q.iso_raw_state_slot_ids if self.has_isoindex else q.raw_state_slot_ids,
             rows, tokens, inputs.page_tables.shape[1], pool.rope_delta.stride(0), mode == "prefill", 128,
-            requests.capacity, prefill_positions is not None)
+            requests.capacity, prefill_positions is not None, self.page_size, self.has_isoindex)
         self._metadata = compile_kernel(_metadata, args, (rows, 1, 1))
         self._hidden = self._rope_delta = self._residual = None
 
@@ -423,6 +446,10 @@ class PreparedDecoderState:
             gdn.accepted_tokens,
             torch.empty((self.rows,), dtype=torch.bool, device=device),
             torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+            torch.full((self.tokens,), self.rows, dtype=torch.int64, device=device) if self.has_isoindex else None,
+            torch.zeros((self.tokens,), dtype=torch.int64, device=device) if self.has_isoindex else None,
+            torch.zeros((self.rows + 1,), dtype=torch.int32, device=device) if self.has_isoindex else None,
+            torch.full((self.rows + 1,), -1, dtype=torch.int64, device=device) if self.has_isoindex else None,
         )
         ple = PLEMetadata(inputs.token_ids[:self.tokens], gdn.query_start_loc, history,
             gdn.convolution_slots, gdn.fresh, gdn.accepted_tokens, gdn.num_seqs, gdn.num_tokens)

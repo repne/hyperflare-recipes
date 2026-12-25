@@ -51,10 +51,13 @@ def _validate_round(Slots, Epochs, Live, Generation, Status, Error, Pending, Con
 def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, PreviousAccepted,
                            Delta, Tokens, Cu, ConvSlots, Fresh, StateIndices, Accepted,
                            NumSeqs, NumTokens, RequestIds, QueryPositions, Rope, SequenceLengths,
-                           SlotMapping, PhysicalPages, PackedPages, Limits, StateRows, RawSlots, LIMITED: tl.constexpr,
+                           SlotMapping, PhysicalPages, PackedPages, Limits, StateRows, RawSlots,
+                           IsoRequestIds, IsoQueryPositions, IsoSequenceLengths, IsoRawSlots,
+                           LIMITED: tl.constexpr,
                            ROWS: tl.constexpr, ROWS_P2: tl.constexpr, WIDTH: tl.constexpr, TOKENS: tl.constexpr,
                            CANDIDATE_STRIDE: tl.constexpr, PAGES: tl.constexpr, DELTA_STRIDE: tl.constexpr,
-                           BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                           BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4, PAGE_SIZE: tl.constexpr = 64,
+                           HAS_ISOINDEX: tl.constexpr = False):
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
     live = tl.minimum(tl.load(Live), ROWS)
@@ -85,8 +88,12 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
         tl.store(Cu + ROWS, total)
         tl.store(NumSeqs, live)
         tl.store(NumTokens, total)
+        if HAS_ISOINDEX:
+            tl.store(IsoSequenceLengths + ROWS, 0)
+            tl.store(IsoRawSlots + ROWS, -1)
     tl.store(ConvSlots + row, model_slot)
-    tl.store(RawSlots + row, tl.where(active, slot + 1, -1))
+    raw_slot_val = tl.where(active, slot + 1, -1)
+    tl.store(RawSlots + row, raw_slot_val)
     tl.store(Fresh + row, False)
     previous = tl.load(PreviousAccepted + slot, active, other=1)
     tl.store(Accepted + row, previous)
@@ -94,17 +101,24 @@ def _verification_metadata(Slots, Live, Active, Positions, Pending, Candidates, 
     # Verification resumes from and commits into the request's live state row; later columns are unused.
     indices = tl.where(columns == 0, tl.load(StateRows + slot * 8, active, other=0), 0)
     tl.store(StateIndices + row * 8 + columns, tl.where(active, indices, 0))
-    tl.store(SequenceLengths + row, tl.where(active, position + length, 0))
+    seq_len_val = tl.where(active, position + length, 0)
+    tl.store(SequenceLengths + row, seq_len_val)
+    if HAS_ISOINDEX:
+        tl.store(IsoSequenceLengths + row, seq_len_val)
+        tl.store(IsoRawSlots + row, raw_slot_val)
     offsets = tl.arange(0, triton.next_power_of_2(WIDTH))
     in_context = active & (offsets < length) & (start + offsets < TOKENS)
     token = tl.load(Candidates + row * CANDIDATE_STRIDE + offsets, in_context, other=248044)
     token = tl.where(offsets == 0, tl.load(Pending + row), token)
     tl.store(Tokens + start + offsets, token, in_context)
     logical = position + offsets
-    page = tl.load(PhysicalPages + slot * PAGES + logical // 64, in_context, other=-1)
+    page = tl.load(PhysicalPages + slot * PAGES + logical // PAGE_SIZE, in_context, other=-1)
     tl.store(RequestIds + start + offsets, row, in_context)
     tl.store(QueryPositions + start + offsets, logical, in_context)
-    tl.store(SlotMapping + start + offsets, page * 64 + logical % 64, in_context)
+    if HAS_ISOINDEX:
+        tl.store(IsoRequestIds + start + offsets, row, in_context)
+        tl.store(IsoQueryPositions + start + offsets, logical, in_context)
+    tl.store(SlotMapping + start + offsets, page * PAGE_SIZE + logical % PAGE_SIZE, in_context)
     delta = tl.load(Delta + model_slot * DELTA_STRIDE, active, other=0)
     for axis in tl.static_range(3):
         tl.store(Rope + (start + offsets) * 3 + axis, logical + delta, in_context)
@@ -156,15 +170,21 @@ class PreparedVerificationState:
         self.inputs, self.requests, self.pool = inputs, requests, pool
         self.tokens, self.rows, self.mode, self.width = tokens, rows, "decode", width
         self.previous_accepted = previous_accepted
+        layout = getattr(pool, "layout", None)
+        self.page_size = getattr(layout, "page_size", 64)
+        self.has_isoindex = getattr(layout, "isoindex_lsb_bits", None) is not None
         device = inputs.token_ids.device
         self.token_ids = torch.full((self.tokens,), 248044, dtype=torch.int64, device=device)
         self.gdn = DeltaMetadata.allocate(rows, device, verification_columns=8)
         self.qsa = QSAMetadata.allocate(tokens=self.tokens, batch=rows,
-            context=inputs.page_tables.shape[1] * 64, device=device)
+            context=inputs.page_tables.shape[1] * self.page_size, device=device,
+            page_size=self.page_size, isoindex=self.has_isoindex)
         self.qsa = QSAMetadata(self.qsa.main_block_table, self.qsa.main_block_table,
             self.qsa.raw_state_slot_ids, self.qsa.request_ids, self.qsa.query_positions,
             self.qsa.rope_positions, self.qsa.sequence_lengths, self.gdn.query_start_loc,
-            self.gdn.accepted_tokens, self.qsa.is_prefilling, self.qsa.slot_mapping)
+            self.gdn.accepted_tokens, self.qsa.is_prefilling, self.qsa.slot_mapping,
+            self.qsa.iso_request_ids, self.qsa.iso_query_positions,
+            self.qsa.iso_sequence_lengths, self.qsa.iso_raw_state_slot_ids)
         self.token_state = PreparedTokenState(requests, self.token_ids, self.gdn.query_start_loc,
             inputs.row_slot_ids[:rows], inputs.row_generations[:rows], inputs.live_rows, history=requests.ple_history, history_pad_id=248044)
         self.token_state.prepare()
@@ -175,7 +195,7 @@ class PreparedVerificationState:
             (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows, requests.generation,
              requests.status, requests.error_code, requests.pending_token, requests.consumed_tokens,
              inputs.query_lengths if token_limits is None else token_limits, token_limits is not None,
-             rows, width, self.tokens, inputs.page_tables.shape[1] * 64, requests.consumed_tokens.stride(0), requests.capacity), (requests.capacity, 1, 1))
+             rows, width, self.tokens, inputs.page_tables.shape[1] * self.page_size, requests.consumed_tokens.stride(0), requests.capacity), (requests.capacity, 1, 1))
         g, q, t = self.gdn, self.qsa, self.token_state
         self._metadata = compile_kernel(_verification_metadata,
             (inputs.row_slot_ids, inputs.live_rows, t.active, t.positions, t.pending_tokens,
@@ -183,9 +203,15 @@ class PreparedVerificationState:
              g.convolution_slots, g.fresh, g.state_indices, g.accepted_tokens, g.num_seqs, g.num_tokens,
              q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths, q.slot_mapping,
              inputs.page_tables, q.main_block_table,
-             inputs.query_lengths if token_limits is None else token_limits, inputs.request_state_rows, q.raw_state_slot_ids, token_limits is not None,
+             inputs.query_lengths if token_limits is None else token_limits, inputs.request_state_rows, q.raw_state_slot_ids,
+             q.iso_request_ids if self.has_isoindex else q.request_ids,
+             q.iso_query_positions if self.has_isoindex else q.query_positions,
+             q.iso_sequence_lengths if self.has_isoindex else q.sequence_lengths,
+             q.iso_raw_state_slot_ids if self.has_isoindex else q.raw_state_slot_ids,
+             token_limits is not None,
              rows, triton.next_power_of_2(rows), width, self.tokens, candidates.stride(0),
-             inputs.page_tables.shape[1], pool.rope_delta.stride(0), 128, requests.capacity), (rows, 1, 1))
+             inputs.page_tables.shape[1], pool.rope_delta.stride(0), 128, requests.capacity,
+             self.page_size, self.has_isoindex), (rows, 1, 1))
 
     def prepare_hidden(self, hidden, sample):
         if hidden.shape != sample.shape:
@@ -246,10 +272,12 @@ class PreparedVerificationState:
         token_ids = torch.full((self.tokens,), 248044, dtype=torch.int64, device=device)
         gdn = DeltaMetadata.allocate(self.rows, device, verification_columns=8)
         q = QSAMetadata.allocate(tokens=self.tokens, batch=self.rows,
-            context=inputs.page_tables.shape[1] * 64, device=device)
+            context=inputs.page_tables.shape[1] * self.page_size, device=device,
+            page_size=self.page_size, isoindex=self.has_isoindex)
         qsa = QSAMetadata(q.main_block_table, q.main_block_table, q.raw_state_slot_ids,
             q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths,
-            gdn.query_start_loc, gdn.accepted_tokens, q.is_prefilling, q.slot_mapping)
+            gdn.query_start_loc, gdn.accepted_tokens, q.is_prefilling, q.slot_mapping,
+            q.iso_request_ids, q.iso_query_positions, q.iso_sequence_lengths, q.iso_raw_state_slot_ids)
         ple = PLEMetadata(token_ids, gdn.query_start_loc, history, gdn.convolution_slots,
             gdn.fresh, gdn.accepted_tokens, gdn.num_seqs, gdn.num_tokens)
         values = {f"gdn.{name}": getattr(gdn, name) for name in gdn.__dataclass_fields__}

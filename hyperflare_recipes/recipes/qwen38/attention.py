@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.attention import paged_kv_write, qsa
+from b12x.attention import isoindex as b12x_isoindex, paged_kv_write, qsa
 from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.preparation import PreparationSession, PreparedCall
 
@@ -25,11 +25,12 @@ from hyperflare_recipes.components.head_norm_rope import (
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
-from hyperflare_recipes.fixtures import qsa as qsa_fixtures
+from hyperflare_recipes.fixtures import isoindex as isoindex_fixtures, qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
-from .attention_overlap import ConcurrentAttention, FunctionalQSA
+from .attention_overlap import ConcurrentAttention, FunctionalQSA, _unpack_isoindex_binding_kwargs
+from .isoindex import IsoIndexQSAState
 from .qsa_sharded import (
     COMPRESS_RATIO,
     DEFAULT_SCORE_WORKSPACE_BYTES,
@@ -233,19 +234,35 @@ class QSAMetadata:
     num_accepted_tokens: torch.Tensor
     is_prefilling: torch.Tensor
     slot_mapping: torch.Tensor
+    iso_request_ids: torch.Tensor | None = None
+    iso_query_positions: torch.Tensor | None = None
+    iso_sequence_lengths: torch.Tensor | None = None
+    iso_raw_state_slot_ids: torch.Tensor | None = None
 
     @classmethod
     def allocate(cls, *, tokens: int, batch: int, context: int,
-                 device: torch.device, page_size: int = 64) -> QSAMetadata:
+                 device: torch.device, page_size: int = 64, isoindex: bool = False) -> QSAMetadata:
         if tokens < batch or min(batch, context) <= 0 or context % page_size:
             raise ValueError("QSA requires positive, page-aligned capacity and tokens >= batch")
         def full(shape, value=-1, dtype=torch.int64):
             return torch.full(shape, value, dtype=dtype, device=device)
-        return cls(full((batch, context // page_size), dtype=torch.int32),
-                   full((batch, context // page_size), dtype=torch.int32), full((batch,)),
-                   full((tokens,)), full((tokens,)), full((tokens, 3)),
-                   full((batch,), 0, torch.int32), full((batch + 1,), 0, torch.int32),
-                   full((batch,), 0, torch.int32), full((batch,), False, torch.bool), full((tokens,)))
+        return cls(
+            full((batch, context // page_size), dtype=torch.int32),
+            full((batch, context // page_size), dtype=torch.int32),
+            full((batch,)),
+            full((tokens,)),
+            full((tokens,)),
+            full((tokens, 3)),
+            full((batch,), 0, torch.int32),
+            full((batch + 1,), 0, torch.int32),
+            full((batch,), 0, torch.int32),
+            full((batch,), False, torch.bool),
+            full((tokens,)),
+            full((tokens,), batch, torch.int64) if isoindex else None,
+            full((tokens,), 0, torch.int64) if isoindex else None,
+            full((batch + 1,), 0, torch.int32) if isoindex else None,
+            full((batch + 1,), -1, torch.int64) if isoindex else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -396,14 +413,15 @@ class PreparedAttention:
     """
 
     def __init__(self, module: torch.nn.Module, weights: Mapping, source: torch.Tensor,
-                 scratch: QSAScratch, state: QSAState, metadata: QSAMetadata,
+                 scratch: QSAScratch, state: QSAState | IsoIndexQSAState, metadata: QSAMetadata,
                  rotary: RotaryTables, *, session: PreparationSession, name: str,
                  draft_tokens: int = 0, workspace: ScratchArena | torch.Tensor | None = None,
                  projection_workspace: ScratchArena | torch.Tensor | None = None,
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, input_encoded=None,
-                 dense_activation_mode: str = "auto") -> None:
+                 dense_activation_mode: str = "auto",
+                 isoindex_gauge=None, isoindex_tables=None, isoindex_z: float = 1.0) -> None:
         if dense_activation_mode not in ("auto", "a16", "quantized"):
             raise ValueError("QSA dense_activation_mode must be 'auto', 'a16', or 'quantized'")
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
@@ -411,6 +429,14 @@ class PreparedAttention:
         self.module, self.scratch, self.state = module, scratch, state
         self.metadata, self.rotary = metadata, rotary
         self.tokens = source.shape[0]
+        self.isoindex_enabled = isinstance(state, IsoIndexQSAState)
+        self.isoindex_lsb_bits = state.lsb_bits if self.isoindex_enabled else None
+        self.isoindex_z = float(isoindex_z)
+        self.isoindex_position_axes = (
+            int(state.raw_rope_positions.shape[2]) if self.isoindex_enabled else 3
+        )
+        if self.isoindex_enabled and (isoindex_gauge is None or isoindex_tables is None):
+            raise ValueError("IsoIndex PreparedAttention requires isoindex_gauge and isoindex_tables")
         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
         q_norm, k_norm = module.q_norm, module.k_norm
@@ -443,24 +469,51 @@ class PreparedAttention:
             and qsa_shard_mode is not None
             and shard is not None
             and shard.world_size > 1
+            and (not self.isoindex_enabled or qsa_shard_mode == "row")
         )
         # When selection runs through PreparedShardedQSA or cache_only, self.plan skips
         # unsharded selection and keeps the default 128 MiB score workspace.
         score_workspace = (
-            None if use_sharded or cache_only
+            None if use_sharded or cache_only or self.isoindex_enabled
             else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         )
-        caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
-                        max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
-                        max_seq_len=context, num_main_cache_pages=cache_pages,
-                        num_compressed_cache_pages=cache_pages,
-                        main_page_size=page_size, compressed_page_size=page_size // 4,
-                        max_speculative_tokens=draft_tokens, position_axes=3,
-                        q_heads=self.q_heads, kv_heads=self.kv_heads,
-                        mrope_sections=(11, 11, 10), mrope_interleaved=True,
-                        rms_norm_eps=module.config.rms_norm_eps,
-                        score_workspace_bytes=score_workspace,
-                        selected_forward_fp8=False)
+        if self.isoindex_enabled:
+            pos_axes = self.isoindex_position_axes
+            caps = b12x_isoindex.Caps(
+                device=source.device,
+                max_batch=batch,
+                kv_dtype=state.main_k_cache.dtype,
+                max_raw_state_slots=state.raw_k_ring.shape[0],
+                max_q_rows=self.tokens,
+                max_seq_len=context,
+                num_main_cache_pages=cache_pages,
+                num_compressed_cache_pages=cache_pages,
+                main_page_size=page_size,
+                compressed_page_size=page_size // 4,
+                max_speculative_tokens=draft_tokens,
+                position_axes=pos_axes,
+                q_heads=self.q_heads,
+                kv_heads=self.kv_heads,
+                mrope_sections=(11, 11, 10) if pos_axes == 3 else None,
+                mrope_interleaved=(pos_axes == 3),
+                rms_norm_eps=module.config.rms_norm_eps,
+                lsb_bits=state.lsb_bits,
+                z_param=self.isoindex_z,
+                single_token_per_request=(self.tokens == batch and not cache_only),
+                selected_forward_fp8=False,
+            )
+        else:
+            caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
+                            max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
+                            max_seq_len=context, num_main_cache_pages=cache_pages,
+                            num_compressed_cache_pages=cache_pages,
+                            main_page_size=page_size, compressed_page_size=page_size // 4,
+                            max_speculative_tokens=draft_tokens, position_axes=3,
+                            q_heads=self.q_heads, kv_heads=self.kv_heads,
+                            mrope_sections=(11, 11, 10), mrope_interleaved=True,
+                            rms_norm_eps=module.config.rms_norm_eps,
+                            score_workspace_bytes=score_workspace,
+                            selected_forward_fp8=False)
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}
@@ -535,37 +588,100 @@ class PreparedAttention:
         )
         if not cache_only:
             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
+        state_fields = tuple(
+            field
+            for field in state.__dataclass_fields__
+            if isinstance(getattr(state, field), torch.Tensor)
+        )
         self.binding_kwargs = {
-            **{field: getattr(state, field) for field in state.__dataclass_fields__},
+            **{field: getattr(state, field) for field in state_fields},
             **{field: getattr(metadata, field) for field in
                ("main_block_table", "compressed_block_table", "raw_state_slot_ids")},
             "index_q_norm_weight": persistent_copy(module.indexer.q_layernorm.weight.detach().float()),
             "index_k_norm_weight": persistent_copy(module.indexer.k_layernorm.weight.detach().float()),
             "rope_cos": rotary.cos, "rope_sin": rotary.sin,
         }
-        operands = {**self.binding_kwargs, "request_ids": metadata.request_ids,
-                    "rope_positions": metadata.rope_positions, "index_query": self.index_query,
-                    "raw_index_key": self.index_key}
-        self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
+        rope_for_abi = (
+            metadata.rope_positions[:, :1]
+            if self.isoindex_enabled and self.isoindex_position_axes == 1
+            else metadata.rope_positions
+        )
+        operands = {
+            **self.binding_kwargs,
+            "request_ids": metadata.request_ids,
+            "rope_positions": rope_for_abi,
+            "index_query": self.index_query,
+            "raw_index_key": self.index_key,
+        }
+        if self.isoindex_enabled:
+            self.plan = b12x_isoindex.plan(
+                caps, invocation=b12x_isoindex.invocation_from_tensors(caps, **operands)
+            )
+            self.binding_kwargs.update(
+                gauge_mu_k_nope=isoindex_gauge.mu_k_nope,
+                gauge_gq_rope=isoindex_gauge.gq_rope,
+                gauge_gk_rope=isoindex_gauge.gk_rope,
+                gauge_GQ_nope=isoindex_gauge.GQ_nope,
+                gauge_GK_nope=isoindex_gauge.GK_nope,
+                gauge_rad128=isoindex_gauge.rad128,
+                tables_lut=isoindex_tables.lut,
+                tables_sub_thresh=isoindex_tables.sub_thresh,
+                tables_dummy_f32=isoindex_tables.dummy_f32,
+                tables_dummy_i64=isoindex_tables.dummy_i64,
+            )
+        else:
+            self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
         k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
         v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
         self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
             k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
 
+        def _bind_kwargs():
+            if self.isoindex_enabled:
+                return _unpack_isoindex_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits)
+            return self.binding_kwargs
+
         def prepare(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
-            binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
+            binding = materialized.bind_for_preparation(scratch=storage, **_bind_kwargs())
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 
-        benchmark_inputs = qsa_fixtures.input_factory(caps, self.binding_kwargs, self.dynamic(),
-            storage=getattr(session, "benchmark_storage", None), session=session)
-        declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare,
-            benchmark_call=partial(qsa_fixtures.benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
+        if self.isoindex_enabled:
+            benchmark_inputs = isoindex_fixtures.input_factory(
+                caps,
+                _bind_kwargs(),
+                self.dynamic(),
+                storage=getattr(session, "benchmark_storage", None),
+                session=session,
+            )
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=f"{name}.isoindex",
+                        prepare_call=prepare,
+                        benchmark_call=partial(
+                            isoindex_fixtures.benchmark_call,
+                            inputs=benchmark_inputs,
+                            workspace=workspace,
+                        ),
+                    ),
+                ),
+            )
+        else:
+            benchmark_inputs = qsa_fixtures.input_factory(caps, self.binding_kwargs, self.dynamic(),
+                storage=getattr(session, "benchmark_storage", None), session=session)
+            declare(session, (self.plan.request(name=f"{name}.qsa", prepare_call=prepare,
+                benchmark_call=partial(qsa_fixtures.benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
+
         def refresh():
             self.workspace = planned_scratch(self.plan.scratch_specs(), workspace)
-            self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+            if self.isoindex_enabled:
+                self.binding = b12x_isoindex.bind(self.plan, scratch=self.workspace, **_bind_kwargs())
+            else:
+                self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
 
         register_finalizer(session, refresh, workspace=workspace)
         self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
@@ -593,7 +709,7 @@ class PreparedAttention:
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
         # run the same kernels serially.
         self.sparse = None
-        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
+        if (not cache_only and not self.isoindex_enabled and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
                 and sm103.is_sm103(source.device)
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
@@ -624,21 +740,54 @@ class PreparedAttention:
                            if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
                            else None)
 
-    def dynamic(self) -> dict:
-        return {"query": self.scratch.query, "index_query": self.index_query,
-                "raw_index_key": self.index_key,
-                **{field: getattr(self.metadata, field) for field in
-                   ("request_ids", "query_positions", "rope_positions", "sequence_lengths",
-                    "query_start_loc", "num_accepted_tokens", "is_prefilling")}}
+    def _build_dynamic(self, *, query, index_query, raw_index_key, metadata) -> dict:
+        rope_positions = (
+            metadata.rope_positions[:, :1]
+            if self.isoindex_enabled and self.isoindex_position_axes == 1
+            else metadata.rope_positions
+        )
+        result = {
+            "query": query,
+            "index_query": index_query,
+            "raw_index_key": raw_index_key,
+            "request_ids": metadata.request_ids,
+            "query_positions": metadata.query_positions,
+            "rope_positions": rope_positions,
+            "sequence_lengths": metadata.sequence_lengths,
+            "query_start_loc": metadata.query_start_loc,
+            "num_accepted_tokens": metadata.num_accepted_tokens,
+            "is_prefilling": metadata.is_prefilling,
+        }
+        if self.isoindex_enabled and metadata.iso_request_ids is not None:
+            result.update(
+                iso_request_ids=metadata.iso_request_ids,
+                iso_query_positions=metadata.iso_query_positions,
+                iso_sequence_lengths=metadata.iso_sequence_lengths,
+                iso_raw_state_slot_ids=metadata.iso_raw_state_slot_ids,
+            )
+        return result
 
-    def rebind_pages_for_preparation(self, state: QSAState) -> None:
+    def dynamic(self) -> dict:
+        return self._build_dynamic(
+            query=self.scratch.query,
+            index_query=self.index_query,
+            raw_index_key=self.index_key,
+            metadata=self.metadata,
+        )
+
+    def rebind_pages_for_preparation(self, state: QSAState | IsoIndexQSAState) -> None:
         """Replace only cache page pools before final CUDA graph capture."""
         if state.main_k_cache.shape[0] > self.cache_page_capacity:
             raise ValueError("replacement cache exceeds prepared QSA page capacity")
         for name in ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
             if getattr(state, name).data_ptr() != getattr(self.state, name).data_ptr():
                 raise ValueError("page rebinding must preserve raw selector state storage")
-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+        page_fields = (
+            ("main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale")
+            if self.isoindex_enabled
+            else ("main_k_cache", "main_v_cache", "compressed_k_cache")
+        )
+        for name in page_fields:
             before, after = getattr(self.state, name), getattr(state, name)
             if (before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
                     or before.dtype != after.dtype or before.device != after.device):
@@ -650,7 +799,14 @@ class PreparedAttention:
         if self.binding_kwargs is None:
             self.state = state
             return
-        self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+        if self.isoindex_enabled:
+            self.binding = b12x_isoindex.bind(
+                self.plan,
+                scratch=self.workspace,
+                **_unpack_isoindex_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
+            )
+        else:
+            self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
         if self.sharded is not None:
             self.sharded.rebind_pages_for_preparation(state)
         self.write_kwargs.update(k_cache=state.main_k_cache, v_cache=state.main_v_cache)
@@ -836,10 +992,12 @@ class PreparedAttention:
             "compressed_block_table": metadata.compressed_block_table,
             "raw_state_slot_ids": metadata.raw_state_slot_ids, "output": attended,
             "selected_positions": selected}
-        dynamic = {"query": query, "index_query": projected_index[:, :512].view(self.tokens, 4, 128),
-            "raw_index_key": projected_index[:, 512:], **{name: getattr(metadata, name) for name in
-                ("request_ids", "query_positions", "rope_positions", "sequence_lengths", "query_start_loc",
-                 "num_accepted_tokens", "is_prefilling")}}
+        dynamic = self._build_dynamic(
+            query=query,
+            index_query=projected_index[:, :512].view(self.tokens, 4, 128),
+            raw_index_key=projected_index[:, 512:],
+            metadata=metadata,
+        )
         common_constants, send = self.sharded.select_row_runtime(source, bindings, dynamic, self.workspace_bytes)
         return RowGatherStage(projected_qkv, query, metadata, bindings, dynamic, common_constants, send)
 
@@ -916,10 +1074,12 @@ class PreparedAttention:
                 "compressed_block_table": metadata.compressed_block_table,
                 "raw_state_slot_ids": metadata.raw_state_slot_ids, "output": attended,
                 "selected_positions": selected}
-            dynamic = {"query": query, "index_query": index_query,
-                "raw_index_key": raw_index_key, **{name: getattr(metadata, name) for name in
-                    ("request_ids", "query_positions", "rope_positions", "sequence_lengths", "query_start_loc",
-                     "num_accepted_tokens", "is_prefilling")}}
+            dynamic = self._build_dynamic(
+                query=query,
+                index_query=index_query,
+                raw_index_key=raw_index_key,
+                metadata=metadata,
+            )
             workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=source.device)
             self.functional_qsa(source, bindings, dynamic, workspace)
             return None
@@ -959,10 +1119,15 @@ class PreparedAttention:
                 "compressed_block_table": metadata.compressed_block_table,
                 "raw_state_slot_ids": metadata.raw_state_slot_ids, "output": attended,
                 "selected_positions": selected}
-            dynamic = {"query": query, "index_query": projected_index[:, :512].view(self.tokens, 4, 128),
-                "raw_index_key": projected_index[:, 512:], **{name: getattr(metadata, name) for name in
-                    ("request_ids", "query_positions", "rope_positions", "sequence_lengths", "query_start_loc",
-                     "num_accepted_tokens", "is_prefilling")}}
+            dynamic = self._build_dynamic(
+                query=query,
+                index_query=projected_index[:, :512].view(self.tokens, 4, 128),
+                raw_index_key=projected_index[:, 512:],
+                metadata=metadata,
+            )
+            observer = getattr(self, "_calibration_observer", None)
+            if observer is not None:
+                observer(dynamic["index_query"], metadata)
             if self.sharded is not None:
                 self.sharded(source, bindings, dynamic, self.workspace_bytes)
             elif self.concurrent is None or projection_workspaces is None:

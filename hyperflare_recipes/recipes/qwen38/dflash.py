@@ -61,11 +61,15 @@ class PreparedTargetState:
         self.inputs, self.requests, self.pool = owner.inputs, owner.requests, owner.pool
         self.tokens, self.rows = metadata.token_ids.numel(), metadata.starts.numel()
         self.mode = "decode"
+        layout = getattr(owner.pool, "layout", None)
+        self.page_size = getattr(layout, "page_size", 64)
+        self.has_isoindex = getattr(layout, "isoindex_lsb_bits", None) is not None
         device = metadata.token_ids.device
         self.gdn = DeltaMetadata.allocate(self.rows, device,
             verification_columns=metadata.max_query_tokens)
         self.qsa = QSAMetadata.allocate(tokens=self.tokens, batch=self.rows,
-            context=owner.context, device=device)
+            context=owner.context, device=device, page_size=self.page_size,
+            isoindex=self.has_isoindex)
         self.token_state = PreparedTokenState(owner.requests, metadata.token_ids,
             metadata.query_start_loc, owner.inputs.row_slot_ids[:self.rows],
             owner.inputs.row_generations[:self.rows], owner.inputs.live_rows,
@@ -117,12 +121,25 @@ class PreparedTargetState:
         else:
             delta = self.owner.pool.reserved_region("rope_delta")[m.state_rows[m.requests], 0]
             rope = torch.where(valid, m.positions + delta, -1)
-        page = m.page_table[m.requests, (m.positions // 64).clamp(0, m.page_table.shape[1] - 1)]
-        q = QSAMetadata(m.page_table, m.page_table, torch.where(active, slots + 1, -1),
-            torch.where(valid, m.requests, -1), m.positions, rope[:, None].expand(-1, 3).contiguous(),
-            torch.where(active, m.starts + m.lengths, 0).to(torch.int32), m.query_start_loc,
+        ps = getattr(self, "page_size", 64)
+        page = m.page_table[m.requests, (m.positions // ps).clamp(0, m.page_table.shape[1] - 1)]
+        raw_slots = torch.where(active, slots + 1, -1)
+        req_ids = torch.where(valid, m.requests, -1)
+        seq_lens = torch.where(active, m.starts + m.lengths, 0).to(torch.int32)
+        if getattr(self, "has_isoindex", False):
+            iso_valid = valid & (m.requests >= 0) & (m.requests < self.rows)
+            iso_req = torch.where(iso_valid, m.requests, self.rows)
+            iso_pos = torch.where(iso_valid, m.positions, 0)
+            iso_seq = torch.cat((seq_lens, torch.zeros((1,), dtype=torch.int32, device=seq_lens.device)))
+            iso_raw = torch.cat((raw_slots, torch.full((1,), -1, dtype=torch.int64, device=raw_slots.device)))
+        else:
+            iso_req = iso_pos = iso_seq = iso_raw = None
+        q = QSAMetadata(m.page_table, m.page_table, raw_slots,
+            req_ids, m.positions, rope[:, None].expand(-1, 3).contiguous(),
+            seq_lens, m.query_start_loc,
             g.accepted_tokens, torch.zeros_like(active),
-            torch.where(valid, page.long() * 64 + m.positions.remainder(64), -1))
+            torch.where(valid, page.long() * ps + m.positions.remainder(ps), -1),
+            iso_req, iso_pos, iso_seq, iso_raw)
         ple = PLEMetadata(m.token_ids, g.query_start_loc, history, g.convolution_slots, g.fresh,
                           g.accepted_tokens, g.num_seqs, g.num_tokens)
         return TargetRuntime(g, q, ple, m, m, inputs=self.owner.inputs)
@@ -156,9 +173,10 @@ class PreparedTarget:
         wide = metadata.max_query_tokens > 1
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
-            if (getattr(owner, "qsa_gather_runtime", None) is not None
+            if (getattr(getattr(owner.pool, "layout", None), "isoindex_lsb_bits", None) is None
+                and getattr(owner, "qsa_gather_runtime", None) is not None
                 and self.state.tokens <= 128
-                and owner.context % (64 * owner.target_weights.shard.world_size) == 0)
+                and owner.context % (self.state.page_size * owner.target_weights.shard.world_size) == 0)
             else {}
         )
         self.forward = PreparedDecoder(owner.target_weights, target_scratch, self.state,
@@ -274,7 +292,7 @@ class SpeculativePreparation(DFlash2Preparation):
         super().__init__(facade, pool, requests, inputs, scratch, decoder=decoder,
             embedding=draft_embedding,
             head=weights.target_lm_head if draft_head is None else draft_head,
-            page_tokens=64, completion=completion, frame=frame, sequence=sequence,
+            page_tokens=getattr(getattr(pool, "layout", None), "page_size", 64), completion=completion, frame=frame, sequence=sequence,
             session=session, workspace=workspaces, verification_width=verification_width,
             runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
             block_size=draft_config.block_size, gather_runtime=gather_runtime,

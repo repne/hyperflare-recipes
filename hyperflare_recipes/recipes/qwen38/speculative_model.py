@@ -63,8 +63,9 @@ class SpeculativePreparation:
         self.prefill_residual = scratch.residual
         self.raw_backup = {name: torch.empty_like(getattr(cache[g.mtp_layer_idx], name)) for name in DRAFT_RAW_FIELDS}
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
+        self.page_size = getattr(getattr(pool, "layout", None), "page_size", 64)
         self.candidates = torch.zeros((requests.capacity, 8), dtype=torch.int64, device=device)
-        self.draft_tables = torch.full((requests.capacity, context // 64), -1, dtype=torch.int32, device=device)
+        self.draft_tables = torch.full((requests.capacity, context // self.page_size), -1, dtype=torch.int32, device=device)
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
         self.draft_rng_generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
         self.draft_rng_offset = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
@@ -78,7 +79,7 @@ class SpeculativePreparation:
 
     def draft_metadata(self, tokens, rows):
         return DraftMetadata(tokens=tokens, rows=rows, context=self.context, device=self.pool.backing.device,
-                             hidden=self.feedback_hidden[:tokens])
+                             hidden=self.feedback_hidden[:tokens], page_size=self.page_size)
 
     def buffers(self):
         return {"draft_page_tables": self.draft_tables}
@@ -243,9 +244,10 @@ class PreparedSpeculativeRound:
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (residual_output is None
+                and getattr(getattr(owner.pool, "layout", None), "isoindex_lsb_bits", None) is None
                 and getattr(owner, "qsa_gather_runtime", None) is not None
                 and tokens <= 128
-                and owner.context % (64 * owner.weights.shard.world_size) == 0)
+                and owner.context % (getattr(owner, "page_size", 64) * owner.weights.shard.world_size) == 0)
             else {}
         )
         self.decoder = decoder_factory(owner.weights, scratch, self.state, owner.cache, owner.rotary,

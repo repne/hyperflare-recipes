@@ -527,9 +527,10 @@ class PreparedTetherTarget:
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (
-                getattr(owner, "qsa_gather_runtime", None) is not None
+                getattr(getattr(owner.pool, "layout", None), "isoindex_lsb_bits", None) is None
+                and getattr(owner, "qsa_gather_runtime", None) is not None
                 and self.state.tokens <= 128
-                and owner.context % (64 * owner.target_weights.shard.world_size) == 0
+                and owner.context % (self.state.page_size * owner.target_weights.shard.world_size) == 0
             )
             else {}
         )
@@ -656,7 +657,7 @@ class TetherSpeculativePreparation:
         self.tether_ple_channel = tether_ple_channel
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
-        self.page_tokens = 64
+        self.page_tokens = getattr(getattr(pool, "layout", None), "page_size", 64)
         self.study_width = None
         device = pool.backing.device
 

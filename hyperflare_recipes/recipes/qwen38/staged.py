@@ -62,7 +62,7 @@ def _rebuild_gdn(shared: tuple[torch.Tensor, ...], only: tuple[torch.Tensor, ...
 
 
 def _flatten_qsa(qsa: QSAMetadata) -> tuple[torch.Tensor, ...]:
-    return (
+    base = (
         qsa.main_block_table,
         qsa.raw_state_slot_ids,
         qsa.request_ids,
@@ -72,9 +72,18 @@ def _flatten_qsa(qsa: QSAMetadata) -> tuple[torch.Tensor, ...]:
         qsa.is_prefilling,
         qsa.slot_mapping,
     )
+    if qsa.iso_request_ids is not None:
+        return base + (
+            qsa.iso_request_ids,
+            qsa.iso_query_positions,
+            qsa.iso_sequence_lengths,
+            qsa.iso_raw_state_slot_ids,
+        )
+    return base
 
 
 def _rebuild_qsa(gdn_shared: tuple[torch.Tensor, ...], qsa_t: tuple[torch.Tensor, ...]) -> QSAMetadata:
+    iso = (qsa_t[8], qsa_t[9], qsa_t[10], qsa_t[11]) if len(qsa_t) == 12 else (None, None, None, None)
     return QSAMetadata(
         qsa_t[0],
         qsa_t[0],
@@ -87,6 +96,7 @@ def _rebuild_qsa(gdn_shared: tuple[torch.Tensor, ...], qsa_t: tuple[torch.Tensor
         gdn_shared[1],
         qsa_t[6],
         qsa_t[7],
+        *iso,
     )
 
 
@@ -256,6 +266,8 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
             attention.sparse is not None,
             sharded_mode,
             attention.parallel_projections is not None,
+            getattr(attention, "isoindex_enabled", False),
+            getattr(attention, "isoindex_lsb_bits", None),
         )
     return (
         "gdn",
@@ -290,8 +302,15 @@ def _gdn_specs(rows: int, state_cols: int, device: torch.device) -> tuple[tuple,
     return shared, only
 
 
-def _qsa_specs(tokens: int, rows: int, pages: int, device: torch.device) -> tuple:
-    return (
+def _qsa_specs(
+    tokens: int,
+    rows: int,
+    pages: int,
+    device: torch.device,
+    *,
+    has_isoindex: bool = False,
+) -> tuple:
+    base = (
         StageTensorSpec((rows, pages), torch.int32, device),
         StageTensorSpec((rows,), torch.int64, device),
         StageTensorSpec((tokens,), torch.int64, device),
@@ -301,6 +320,14 @@ def _qsa_specs(tokens: int, rows: int, pages: int, device: torch.device) -> tupl
         StageTensorSpec((rows,), torch.bool, device),
         StageTensorSpec((tokens,), torch.int64, device),
     )
+    if has_isoindex:
+        return base + (
+            StageTensorSpec((tokens,), torch.int64, device),
+            StageTensorSpec((tokens,), torch.int64, device),
+            StageTensorSpec((rows + 1,), torch.int32, device),
+            StageTensorSpec((rows + 1,), torch.int64, device),
+        )
+    return base
 
 
 def _carry_specs(kind: str, tokens: int, hidden_size: int, residual_width: int, device: torch.device) -> tuple:
@@ -805,6 +832,7 @@ class _DecoderLayerStage:
         incoming_pred: bool,
         want_outgoing_pred: bool,
         in_place_carry: bool = False,
+        qsa_len: int = 8,
     ):
         self.attn_hc, self.attention, self.mlp_hc, self.moe = layer
         self.reductions_pair = reductions_pair
@@ -818,6 +846,7 @@ class _DecoderLayerStage:
         self.want_outgoing_pred = want_outgoing_pred
         self.in_place_carry = in_place_carry
         self._carry_len = 3 if enter_kind == "mix" else (2 if enter_kind == "norm" else 1)
+        self._qsa_len = qsa_len
 
     def __call__(self, *args):
         gdn_shared = args[0:3]
@@ -829,8 +858,8 @@ class _DecoderLayerStage:
             pos += 8
             gdn = _rebuild_gdn(gdn_shared, gdn_only)
         else:
-            qsa_t = args[pos : pos + 8]
-            pos += 8
+            qsa_t = args[pos : pos + self._qsa_len]
+            pos += self._qsa_len
             qsa = _rebuild_qsa(gdn_shared, qsa_t)
         carry = args[pos : pos + self._carry_len]
         pos += self._carry_len
@@ -914,13 +943,15 @@ class _DecoderTailStage:
             self.abs_mtp = None
         self._carry_len = 3 if enter_kind == "mix" else (2 if enter_kind == "norm" else 1)
         self._tail_meta_len = 6 if absorption is not None else 3
+        self._qsa_len = 12 if getattr(decoder.state, "has_isoindex", False) else 8
 
     def __call__(self, *args):
         gdn_shared = args[0:3]
         gdn_only = args[3:11]
-        qsa_t = args[11:19]
-        tail_meta = args[19 : 19 + self._tail_meta_len]
-        pos = 19 + self._tail_meta_len
+        qsa_end = 11 + self._qsa_len
+        qsa_t = args[11:qsa_end]
+        tail_meta = args[qsa_end : qsa_end + self._tail_meta_len]
+        pos = qsa_end + self._tail_meta_len
         carry = args[pos : pos + self._carry_len]
         pos += self._carry_len
         pred = args[pos : pos + 3] if self.incoming_pred else None
@@ -1060,15 +1091,17 @@ class _SpeculativeTailStage:
         self.sequence = getattr(o, "sequence", None)
         self._carry_len = 3 if enter_kind == "mix" else (2 if enter_kind == "norm" else 1)
         self._raw_field_count = len(DRAFT_RAW_FIELDS)
+        self._qsa_len = 12 if getattr(spec_round.state, "has_isoindex", False) else 8
 
     def __call__(self, *args):
         b, ew = self.batch, self.effective_width
         gdn_shared = args[0:3]
         gdn_only = args[3:11]
-        qsa_t = args[11:19]
-        token_ids = args[19]
-        tail_meta = args[20:23]
-        pos = 23
+        qsa_end = 11 + self._qsa_len
+        qsa_t = args[11:qsa_end]
+        token_ids = args[qsa_end]
+        tail_meta = args[qsa_end + 1 : qsa_end + 4]
+        pos = qsa_end + 4
         spec_tail_len = 7 + self._raw_field_count
         spec_tail = args[pos : pos + spec_tail_len]
         pos += spec_tail_len
@@ -1401,6 +1434,7 @@ def _build_body_stages(
             incoming_pred=prev_pred,
             want_outgoing_pred=out_pred,
             in_place_carry=in_place_carry,
+            qsa_len=len(qsa_specs),
         )
         stages.append(
             CompiledStage(
@@ -1434,8 +1468,9 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
     has_abs = absorption is not None
     has_score = pre_begin is not None
 
+    has_isoindex = bool(getattr(state, "has_isoindex", False))
     gdn_shared_specs, gdn_only_specs = _gdn_specs(rows, 1, device)
-    qsa_specs = _qsa_specs(tokens, rows, pages, device)
+    qsa_specs = _qsa_specs(tokens, rows, pages, device, has_isoindex=has_isoindex)
     ple_specs = (StageTensorSpec((rows, 2), torch.int64, device),) + (
         (StageTensorSpec((1,), torch.int32, device),) if has_inj else ()
     )
@@ -1455,7 +1490,7 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
     begin_writes = (
         ("gdn_shared", 3),
         ("gdn_only", 8),
-        ("qsa", 8),
+        ("qsa", len(qsa_specs)),
         ("ple", len(ple_specs)),
         ("tail_meta", len(tail_meta_specs)),
     )
@@ -1553,8 +1588,9 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
     mtp_layer_idx = getattr(o, "mtp_layer_idx", 48)
     residual_width = getattr(o, "residual_width", g.residual_width)
 
+    has_isoindex = bool(getattr(spec_round.state, "has_isoindex", False))
     gdn_shared_specs, gdn_only_specs = _gdn_specs(b, 8, device)
-    qsa_specs = _qsa_specs(tokens, b, pages, device)
+    qsa_specs = _qsa_specs(tokens, b, pages, device, has_isoindex=has_isoindex)
     spec_token_specs = (StageTensorSpec((tokens,), torch.int64, device),)
     ple_specs = (StageTensorSpec((b, 2), torch.int64, device),)
     tail_meta_specs = (
@@ -1582,7 +1618,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
     begin_writes = (
         ("gdn_shared", 3),
         ("gdn_only", 8),
-        ("qsa", 8),
+        ("qsa", len(qsa_specs)),
         ("spec_tokens", 1),
         ("ple", len(ple_specs)),
         ("tail_meta", len(tail_meta_specs)),

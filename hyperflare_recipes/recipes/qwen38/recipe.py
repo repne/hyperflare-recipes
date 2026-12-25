@@ -47,6 +47,7 @@ from hyperflare_recipes.parameters import (
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
 from .draft_config import draft_spec
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
+from .isoindex import IsoIndexParameters
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
 _TARGET_PAGE_LAYERS = 12
@@ -663,6 +664,7 @@ RECIPE = Recipe(
 class Qwen4Parameters(Qwen38Parameters):
     """Tether reads full, unsharded target KV and recurrent state on Qwen4."""
 
+    isoindex: IsoIndexParameters = IsoIndexParameters()
     draft_checkpoint: str | None = param(
         None, flag="--draft-checkpoint", metavar="PATH", value_type=str,
         group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,

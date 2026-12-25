@@ -34,6 +34,9 @@ class HybridStateLayout(StateLayout):
     speculative_tokens: int = 0
     draft_ring_capacity: int = 0
     geometry: QwenGeometry = QWEN38_GEOMETRY
+    page_size: int = 64
+    position_axes: int = 3
+    isoindex_lsb_bits: int | None = None
 
     @classmethod
     def build(
@@ -43,9 +46,16 @@ class HybridStateLayout(StateLayout):
         world_size: int = 1,
         draft_config=None,
         geometry: QwenGeometry = QWEN38_GEOMETRY,
+        page_size: int = 64,
+        position_axes: int = 3,
+        isoindex_lsb_bits: int | None = None,
     ) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
+        if isoindex_lsb_bits is not None and page_size != 128:
+            raise ValueError("IsoIndex hybrid state requires page_size=128")
+        if position_axes not in (1, 3):
+            raise ValueError("hybrid state position_axes must be 1 or 3")
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
         TensorParallelShard(0, world_size)
@@ -65,23 +75,48 @@ class HybridStateLayout(StateLayout):
         add("rope_delta", (1,), torch.int64)
         from b12x.attention import qsa
 
+        kv_heads = max(1, g.num_key_value_heads // world_size)
+        if isoindex_lsb_bits is not None:
+            from b12x.attention import isoindex as b12x_isoindex
+
+            iso_geometry = b12x_isoindex.cache_requirements(
+                main_page_size=page_size,
+                position_axes=position_axes,
+                kv_heads=kv_heads,
+                max_speculative_tokens=speculative_tokens,
+                lsb_bits=isoindex_lsb_bits,
+                kv_dtype=torch.float8_e4m3fn,
+            )
+            for layer in g.qsa_layers:
+                add(f"qsa.{layer}.raw_keys", iso_geometry.raw_k_ring_shape, torch.bfloat16)
+                add(f"qsa.{layer}.raw_positions", iso_geometry.raw_logical_positions_shape, torch.int64)
+                add(f"qsa.{layer}.raw_rope", iso_geometry.raw_rope_positions_shape, torch.int64)
+                add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
+                add(f"qsa.{layer}.boundary_key", iso_geometry.main_k_page_shape, iso_geometry.kv_dtype)
+                add(f"qsa.{layer}.boundary_value", iso_geometry.main_v_page_shape, iso_geometry.kv_dtype)
+                add(f"qsa.{layer}.boundary_msb", iso_geometry.isoindex_msb_page_shape, torch.uint8)
+                add(f"qsa.{layer}.boundary_lsb", iso_geometry.isoindex_lsb_page_shape, torch.uint8)
+                add(f"qsa.{layer}.boundary_scale", iso_geometry.isoindex_scale_page_shape, torch.float16)
         qsa_geometry = qsa.cache_requirements(
-            main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
+            main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
             max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
         )
-        for layer in g.qsa_layers:
-            add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
-            add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
-            add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+        if isoindex_lsb_bits is None:
+            for layer in g.qsa_layers:
+                add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
+                add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
+                add(f"qsa.{layer}.raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
+                add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
+                add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+                add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+                add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
         from hyperflare_recipes.components.tether_geometry import TetherConfig
+        from .isoindex import _NonMtpSentinel
 
         is_tether = isinstance(draft_config, TetherConfig)
+        is_non_mtp_sentinel = isinstance(draft_config, _NonMtpSentinel)
         ring = 0
-        if speculative_tokens and (draft_config is None or is_tether):
+        if speculative_tokens and (draft_config is None or is_tether or is_non_mtp_sentinel):
             add("target_residual", (g.residual_width,), torch.bfloat16)
         if speculative_tokens and draft_config is None:
             add("target_residual_position", (3,), torch.int64)
@@ -96,13 +131,22 @@ class HybridStateLayout(StateLayout):
             add("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
             add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
-        if draft_config is not None and not is_tether:
+        if draft_config is not None and not is_tether and not is_non_mtp_sentinel:
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
 
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
         layout = StateLayout.from_specs(specifications, rotary_region="rope_delta")
-        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g,
-                   rotary_region=layout.rotary_region)
+        return cls(
+            layout.regions,
+            layout.row_bytes,
+            speculative_tokens,
+            ring,
+            g,
+            page_size,
+            position_axes,
+            isoindex_lsb_bits,
+            rotary_region=layout.rotary_region,
+        )
 
 
 @dataclass(frozen=True)
@@ -132,7 +176,9 @@ class HybridStatePool(StateStorage):
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
                  storage=None, backed_slots: int | None = None, maximum_rows: int | None = None,
-                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
+                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 page_size: int = 64, position_axes: int = 3,
+                 isoindex_lsb_bits: int | None = None) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -143,6 +189,8 @@ class HybridStatePool(StateStorage):
         layout = HybridStateLayout.build(
             speculative_tokens=speculative_tokens, world_size=world_size,
             draft_config=draft_config, geometry=geometry,
+            page_size=page_size, position_axes=position_axes,
+            isoindex_lsb_bits=isoindex_lsb_bits,
         )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate(
@@ -280,6 +328,7 @@ def _transfer(
     OP_BLOCK: tl.constexpr,
     LIVE: tl.constexpr = 4,
     EXCLUDED: tl.constexpr = (),
+    PAGE_SIZE: tl.constexpr = 64,
 ):
     command, tile = tl.program_id(0), tl.program_id(1)
     count = tl.load(Count)
@@ -310,9 +359,9 @@ def _transfer(
         error = tl.where(live & ((expected < 0) | ((operation == 1) & (expected != 0))
                          | ((operation == 0) & ((expected <= 0) | (consumed != expected)))), 4, error)
         physical_slot = tl.load(Requests + command)
-        endpoint = expected // 64
+        endpoint = expected // PAGE_SIZE
         physical_valid = (physical_slot >= 0) & (physical_slot < LIVE)
-        tail = live & (operation == 0) & (expected > 0) & (expected % 64 != 0)
+        tail = live & (operation == 0) & (expected > 0) & (expected % PAGE_SIZE != 0)
         error = tl.where(live & ~physical_valid, 2, error)
         page = tl.load(Tables + physical_slot * TABLE_WIDTH + endpoint,
                        tail & physical_valid & (endpoint < TABLE_WIDTH), other=-1)
@@ -322,7 +371,7 @@ def _transfer(
                 logical = endpoint - 1 + part
                 needed = live & (operation == 0) & (expected > 1) & (logical >= 0)
                 if part == 1:
-                    needed &= expected % 64 >= 2
+                    needed &= expected % PAGE_SIZE >= 2
                 page = tl.load(DraftTables + physical_slot * TABLE_WIDTH + logical,
                                needed & physical_valid & (logical < TABLE_WIDTH), other=-1)
                 error = tl.where(needed & ((logical >= TABLE_WIDTH) | (page < 0) | (page >= PAGE_COUNT)), 8, error)
@@ -332,7 +381,7 @@ def _transfer(
                                live & physical_valid & (raw_slot < 0) & (operation == 0), other=1)
             error = tl.where(live & ((selected < 1) | (selected > 8)), 5, error)
     else:
-        error = tl.where(restoring & ((consumed < 0) | (consumed % 64 != 0)), 4, error)
+        error = tl.where(restoring & ((consumed < 0) | (consumed % PAGE_SIZE != 0)), 4, error)
     error = tl.where(restoring & (accepted <= 0), 5, error)
     others = tl.arange(0, OP_BLOCK)
     other_destination = tl.load(Destinations + others, others < CAPACITY, other=-1)
@@ -542,6 +591,7 @@ class PreparedStateTransfers:
             tuple((r.offset, r.offset + r.nbytes) for r in pool.layout.regions
                   if exact is not None and exact.previous_accepted is None
                   and (r.name.startswith("draft_") or r.name.startswith("target_residual"))),
+            pool.layout.page_size,
         )
         self._qsa_grid = (capacity, len(self.qsa_states), 1)
         self._qsa_args = (
@@ -589,7 +639,8 @@ class PreparedStateTransfers:
 @triton.jit
 def _checkpoint_raw(Pointers, Backing, Sources, Destinations, Operations, Expected, Count, Errors, Requests, RawSlots,
                     ROW_BYTES: tl.constexpr, ELEMENTS: tl.constexpr, RING: tl.constexpr,
-                    FIELD: tl.constexpr, DRAFT: tl.constexpr, BLOCK: tl.constexpr, LIVE: tl.constexpr = 4):
+                    FIELD: tl.constexpr, DRAFT: tl.constexpr, BLOCK: tl.constexpr, LIVE: tl.constexpr = 4,
+                    AXES: tl.constexpr = 3):
     command, layer = tl.program_id(0), tl.program_id(1)
     source, destination = tl.load(Sources + command), tl.load(Destinations + command)
     operation = tl.load(Operations + command)
@@ -611,7 +662,7 @@ def _checkpoint_raw(Pointers, Backing, Sources, Destinations, Operations, Expect
         if FIELD == 3:
             value = tl.full((BLOCK,), 0, tl.int64) + endpoint - 1
         else:
-            ring_index = index // 128 if FIELD == 0 else (index // 3 if FIELD == 2 else index)
+            ring_index = index // 128 if FIELD == 0 else (index // AXES if FIELD == 2 else index)
             tag = tl.load(tags + slot * RING + ring_index, mask, other=-1)
             valid = (tag >= 0) & (tag < endpoint)
             value = tl.load(pointer + slot * ELEMENTS + index, mask & valid, other=0 if FIELD == 0 else -1)
@@ -628,7 +679,8 @@ def _checkpoint_raw(Pointers, Backing, Sources, Destinations, Operations, Expect
 @triton.jit
 def _checkpoint_pages(Pointers, Backing, Tables, Sources, Destinations, Operations, Expected, Count, Errors, Requests, RawSlots,
                       ROW_BYTES: tl.constexpr, ELEMENTS: tl.constexpr, TABLE_WIDTH: tl.constexpr,
-                      DRAFT_PART: tl.constexpr, BLOCK: tl.constexpr, LIVE: tl.constexpr = 4):
+                      DRAFT_PART: tl.constexpr, BLOCK: tl.constexpr, LIVE: tl.constexpr = 4,
+                      PAGE_SIZE: tl.constexpr = 64):
     command, layer, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     source, destination = tl.load(Sources + command), tl.load(Destinations + command)
     endpoint = tl.load(Expected + command)
@@ -636,14 +688,14 @@ def _checkpoint_pages(Pointers, Backing, Tables, Sources, Destinations, Operatio
     restore = tl.load(RawSlots + command) >= 0
     active = (command < tl.load(Count)) & (tl.load(Errors + command) == 0)
     active &= (tl.load(Operations + command) == 0) & (snapshot | restore) & (endpoint > 0)
-    logical = endpoint // 64
+    logical = endpoint // PAGE_SIZE
     if DRAFT_PART < 0:
-        active &= endpoint % 64 != 0
+        active &= endpoint % PAGE_SIZE != 0
     else:
         logical += DRAFT_PART - 1
         active &= (endpoint > 1) & (logical >= 0)
         if DRAFT_PART == 1:
-            active &= endpoint % 64 >= 2
+            active &= endpoint % PAGE_SIZE >= 2
     slot = tl.load(Requests + command)
     page = tl.load(Tables + slot * TABLE_WIDTH + logical, active, other=-1).to(tl.int64)
     active &= page >= 0
@@ -722,12 +774,30 @@ class PreparedCheckpointCaches:
         groups = [(self.states, tuple(f"qsa.{layer}." for layer in g.qsa_layers), False)]
         if self.draft is not None:
             groups.append(((self.draft,), ("draft_",), True))
+        page_size = pool.layout.page_size
         for states, prefixes, draft in groups:
             ring = states[0].raw_k_ring.shape[1]
+            axes = states[0].raw_rope_positions.shape[2]
+            is_iso = hasattr(states[0], "isoindex_msb")
+            page_fields = (
+                (
+                    ("main_k_cache", "boundary_key"),
+                    ("main_v_cache", "boundary_value"),
+                    ("isoindex_msb", "boundary_msb"),
+                    ("isoindex_lsb", "boundary_lsb"),
+                    ("isoindex_scale", "boundary_scale"),
+                )
+                if is_iso
+                else (
+                    ("main_k_cache", "boundary_key"),
+                    ("main_v_cache", "boundary_value"),
+                    ("compressed_k_cache", "boundary_selector"),
+                )
+            )
             for state in states:
                 if state.raw_k_ring.shape[0] < slots + 1 or state.raw_k_ring.shape[1] != ring:
                     raise ValueError("checkpoint raw-state geometry differs across layers")
-                for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+                for name, _ in page_fields:
                     value = getattr(state, name)
                     if value.shape[0] != self.page_count or value.device != pool.backing.device or not value.is_contiguous():
                         raise ValueError("checkpoint page pools must share capacity and contiguous device layout")
@@ -748,10 +818,9 @@ class PreparedCheckpointCaches:
                 self.operations.append(compile_kernel(_checkpoint_raw,
                     (pointer, pool.backing, metadata.source_slots, metadata.destination_slots, metadata.operation,
                      metadata.expected_consumed, metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes,
-                     size, ring, field, draft, triton.next_power_of_2(size), slots), (metadata.source_slots.numel(), len(states), 1)))
+                     size, ring, field, draft, triton.next_power_of_2(size), slots, axes), (metadata.source_slots.numel(), len(states), 1)))
             for part in ((0, 1) if draft else (-1,)):
-                for name, suffix in (("main_k_cache", "boundary_key"), ("main_v_cache", "boundary_value"),
-                                      ("compressed_k_cache", "boundary_selector")):
+                for name, suffix in page_fields:
                     pointers = []
                     for state, prefix in zip(states, prefixes, strict=True):
                         region = pool.layout.region(prefix + suffix + ("_extra" if part == 1 else ""))
@@ -765,7 +834,7 @@ class PreparedCheckpointCaches:
                     self.operations.append(compile_kernel(_checkpoint_pages,
                         (pointer, pool.backing, self.draft_tables if draft else tables, metadata.source_slots,
                          metadata.destination_slots, metadata.operation, metadata.expected_consumed,
-                         metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes, size, tables.shape[1], part, 1024, slots),
+                         metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes, size, tables.shape[1], part, 1024, slots, page_size),
                         (metadata.source_slots.numel(), len(states), triton.cdiv(size, 1024))))
 
     def __call__(self):
