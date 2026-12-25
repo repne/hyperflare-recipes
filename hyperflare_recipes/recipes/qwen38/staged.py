@@ -257,6 +257,8 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
 
 
 def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
+    if attention is None:
+        return ("none",)
     if is_qsa:
         sharded_mode = None if attention.sharded is None else (attention.sharded.mode, attention.sharded.overlap)
         return (

@@ -540,6 +540,8 @@ def _split_prefill_metadata(gdn, qsa, half: int):
     raw_slots_a = torch.where(active_a, qsa.raw_state_slot_ids, -1)
     raw_slots_b = torch.where(active_b, qsa.raw_state_slot_ids, -1)
     if qsa.iso_request_ids is not None:
+        if qsa.sequence_lengths.shape != (1,):
+            raise ValueError("_split_prefill_metadata requires single-sequence prefill metadata")
         iso_a = (
             qsa.iso_request_ids[:half],
             qsa.iso_query_positions[:half],

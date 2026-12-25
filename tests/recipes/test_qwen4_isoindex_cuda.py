@@ -763,6 +763,12 @@ def test_isoindex_prepared_attention_functional_rebind_and_benchmark_cuda(
         assert attn.plan.query.single_token_per_request is single_token
         assert attn.plan.query.position_axes == position_axes
         assert attn.plan.query.lsb_bits == lsb_bits
+        if cache_only:
+            assert attn.plan.query.score_workspace_bytes == 1
+            assert attn.plan.override is not None
+            assert session._recorded_requests["test_iso_attn.isoindex"].benchmark_call is None
+        else:
+            assert session._recorded_requests["test_iso_attn.isoindex"].benchmark_call is not None
 
         from hyperflare_recipes.recipes.qwen38.isoindex import unpack_isoindex_binding_kwargs
 
@@ -1856,3 +1862,63 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
             graph.reset()
     finally:
         session.close()
+
+
+@CUDA
+@torch.no_grad()
+def test_prepare_group_inputs_kernel_bounds_and_sentinels_cuda():
+    """_prepare_group_inputs_kernel guards req >= BATCH and pos < 0 while emitting IsoIndex sentinels."""
+    import triton
+    from hyperflare_recipes.recipes.qwen38 import qsa_sharded
+
+    device = torch.device("cuda:0")
+    batch, rows, width, world, page_groups = 4, 8, 8, 2, 32
+    half_width = width // world
+    full_table = torch.arange(batch * width, dtype=torch.int32, device=device).view(batch, width)
+    half_table = torch.full((batch, half_width), -99, dtype=torch.int32, device=device)
+    req = torch.tensor([0, 2, -1, batch, 999, 1, -1, -1], dtype=torch.int64, device=device)
+    pos = torch.tensor([19, 15, -1, 10, 10, -1, 0, -5], dtype=torch.int64, device=device)
+    seq = torch.tensor([24, 20, 16, 0], dtype=torch.int32, device=device)
+    rank = torch.tensor([0], dtype=torch.int64, device=device)
+    local_pos = torch.full((rows,), -99, dtype=torch.int64, device=device)
+    local_seq = torch.full((batch,), -99, dtype=torch.int32, device=device)
+    g_elig = torch.full((rows,), -99, dtype=torch.int32, device=device)
+    iso_req = torch.full((rows,), -99, dtype=torch.int64, device=device)
+    iso_pos = torch.full((rows,), -99, dtype=torch.int64, device=device)
+    iso_seq = torch.full((batch + 1,), -99, dtype=torch.int32, device=device)
+
+    block_t = 256
+    tiles = triton.cdiv(half_width, block_t)
+    qsa_sharded._prepare_group_inputs_kernel[(batch * tiles + 1,)](
+        full_table,
+        half_table,
+        req,
+        pos,
+        seq,
+        rank,
+        local_pos,
+        local_seq,
+        g_elig,
+        iso_req,
+        iso_pos,
+        iso_seq,
+        full_table.stride(0),
+        half_table.stride(0),
+        HALF_WIDTH=half_width,
+        TILES=tiles,
+        BATCH=batch,
+        ROWS=rows,
+        BLOCK_T=block_t,
+        BLOCK_R=triton.next_power_of_2(rows),
+        BLOCK_B=triton.next_power_of_2(batch),
+        PAGE_GROUPS=page_groups,
+        WORLD=world,
+        EMIT_ISO_SENTINELS=True,
+        num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert g_elig.tolist() == [5, 4, 0, 0, 0, 0, 0, 0]
+    assert local_pos.tolist() == [19, 15, -1, -1, -1, -1, -1, -1]
+    assert iso_req.tolist() == [0, 2, batch, batch, batch, batch, batch, batch]
+    assert iso_pos.tolist() == [19, 15, 0, 0, 0, 0, 0, 0]
+    assert iso_seq.tolist() == [24, 20, 16, 0, 0]

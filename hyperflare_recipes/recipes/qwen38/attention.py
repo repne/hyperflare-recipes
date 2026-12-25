@@ -486,12 +486,17 @@ class PreparedAttention:
             and shard is not None
             and shard.world_size > 1
         )
-        # When selection runs through PreparedShardedQSA or cache_only, self.plan skips
-        # unsharded selection and keeps the default score workspace.
-        if use_sharded or cache_only:
+        # cache_only IsoIndex layers never execute Stage-1 selection or Stage-2 attention,
+        # so keep minimal Stage-1 scratch and skip Stage-2 autotuning. Sharded plans still
+        # use self.plan for Stage-2 sparse GQA autotuning and keep the default workspace.
+        if self.isoindex_enabled and cache_only:
+            score_workspace = 1
+        elif use_sharded or cache_only:
             score_workspace = None
         elif self.isoindex_enabled:
-            score_workspace = isoindex_prefill_score_workspace_bytes(self.tokens, context)
+            score_workspace = isoindex_prefill_score_workspace_bytes(
+                self.tokens, context, z_param=self.isoindex_z
+            )
         else:
             score_workspace = _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         if single_token_per_request is None:
@@ -500,7 +505,10 @@ class PreparedAttention:
             raise ValueError(
                 "single_token_per_request requires tokens <= batch and cache_only=False"
             )
-        self.isoindex_single_token = bool(single_token_per_request) if self.isoindex_enabled else False
+        # Sharded plans never invoke hero fused decode on self.plan (only cache_only and
+        # run_sharded_attention), so avoid compiling dead single-token selector kernels.
+        plan_single_token = bool(single_token_per_request) and not use_sharded
+        self.isoindex_single_token = plan_single_token if self.isoindex_enabled else False
         common_caps = dict(
             device=source.device,
             max_batch=batch,
@@ -528,7 +536,7 @@ class PreparedAttention:
                 mrope_interleaved=(pos_axes == 3),
                 lsb_bits=state.lsb_bits,
                 z_param=self.isoindex_z,
-                single_token_per_request=single_token_per_request,
+                single_token_per_request=plan_single_token,
                 score_workspace_bytes=score_workspace,
             )
         else:
@@ -621,21 +629,24 @@ class PreparedAttention:
             "index_k_norm_weight": persistent_copy(module.indexer.k_layernorm.weight.detach().float()),
             "rope_cos": rotary.cos, "rope_sin": rotary.sin,
         }
-        rope_for_abi = (
-            metadata.rope_positions[:, :1]
-            if self.isoindex_enabled and self.isoindex_position_axes == 1
-            else metadata.rope_positions
-        )
         operands = {
             **self.binding_kwargs,
             "request_ids": metadata.request_ids,
-            "rope_positions": rope_for_abi,
+            "rope_positions": self._rope_positions(metadata),
             "index_query": self.index_query,
             "raw_index_key": self.index_key,
         }
         if self.isoindex_enabled:
+            # Pin Stage-2 config on cache_only plans since they never run sparse attention.
+            plan_override = (
+                b12x_isoindex.IsoIndexConfig(backend="cutedsl", sparse_gqa_direct_kv_warps=2)
+                if cache_only
+                else None
+            )
             self.plan = b12x_isoindex.plan(
-                caps, invocation=b12x_isoindex.invocation_from_tensors(caps, **operands)
+                caps,
+                invocation=b12x_isoindex.invocation_from_tensors(caps, **operands),
+                override=plan_override,
             )
             self.binding_kwargs.update(pack_isoindex_sidecar(isoindex_gauge, isoindex_tables))
         else:
@@ -652,27 +663,32 @@ class PreparedAttention:
                 scratch=storage,
                 **resolve_qsa_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
             )
-            return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
-                                owners=prime_owners(workspace, storage, binding))
+            prep_extra = {"cache_only": True} if (self.isoindex_enabled and self.cache_only) else {}
+            return PreparedCall(
+                run=lambda: materialized.run_for_preparation(binding, **self.dynamic(), **prep_extra),
+                owners=prime_owners(workspace, storage, binding),
+            )
 
-        benchmark_inputs = qsa_fixtures.input_factory(
-            caps,
-            resolve_qsa_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
-            self.dynamic(),
-            storage=getattr(session, "benchmark_storage", None),
-            session=session,
-        )
+        request_kwargs = {"prepare_call": prepare}
+        if not (self.isoindex_enabled and cache_only):
+            benchmark_inputs = qsa_fixtures.input_factory(
+                caps,
+                resolve_qsa_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
+                self.dynamic(),
+                storage=getattr(session, "benchmark_storage", None),
+                session=session,
+            )
+            request_kwargs["benchmark_call"] = partial(
+                qsa_fixtures.benchmark_call,
+                inputs=benchmark_inputs,
+                workspace=workspace,
+            )
         declare(
             session,
             (
                 self.plan.request(
                     name=f"{name}.{'isoindex' if self.isoindex_enabled else 'qsa'}",
-                    prepare_call=prepare,
-                    benchmark_call=partial(
-                        qsa_fixtures.benchmark_call,
-                        inputs=benchmark_inputs,
-                        workspace=workspace,
-                    ),
+                    **request_kwargs,
                 ),
             ),
         )
@@ -743,19 +759,19 @@ class PreparedAttention:
                            if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
                            else None)
 
+    def _rope_positions(self, metadata) -> torch.Tensor:
+        if self.isoindex_enabled and self.isoindex_position_axes == 1:
+            return metadata.rope_positions[:, :1]
+        return metadata.rope_positions
+
     def _build_dynamic(self, *, query, index_query, raw_index_key, metadata) -> dict:
-        rope_positions = (
-            metadata.rope_positions[:, :1]
-            if self.isoindex_enabled and self.isoindex_position_axes == 1
-            else metadata.rope_positions
-        )
         result = {
             "query": query,
             "index_query": index_query,
             "raw_index_key": raw_index_key,
             "request_ids": metadata.request_ids,
             "query_positions": metadata.query_positions,
-            "rope_positions": rope_positions,
+            "rope_positions": self._rope_positions(metadata),
             "sequence_lengths": metadata.sequence_lengths,
             "query_start_loc": metadata.query_start_loc,
             "num_accepted_tokens": metadata.num_accepted_tokens,

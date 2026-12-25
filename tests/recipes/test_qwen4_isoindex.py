@@ -2318,3 +2318,547 @@ def test_qwen_weight_loader_nvfp4_group_row_alignment_compressed_tensors_and_mod
     loader_mo.quantization = {"head": {"quant_algo": "W4A16_NVFP4"}}
     assert loader_mo._load_nvfp4_group(("head",), row_ranges=(None,), row_alignment=32, temporary=True) == "modelopt-packed"
     assert forwarded == {"row_alignment": 32, "prefixes": ("head",)}
+
+
+def test_staged_attn_structural_tag_handles_none_and_split_prefill_guards_batch_cpu():
+    staged_mod = _require_module("hyperflare_recipes.recipes.qwen38.staged")
+    decoder_mod = _require_module("hyperflare_recipes.recipes.qwen38.decoder")
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    assert staged_mod._attn_structural_tag(None, is_qsa=False) == ("none",)
+    assert staged_mod._attn_structural_tag(None, is_qsa=True) == ("none",)
+
+    gdn = DeltaMetadata.allocate(2, "cpu")
+    qsa_two = QSAMetadata.allocate(tokens=8, batch=2, context=512, device="cpu", page_size=128, isoindex=True)
+    with pytest.raises(ValueError, match="single-sequence prefill"):
+        decoder_mod._split_prefill_metadata(gdn, qsa_two, half=4)
+
+
+def test_isoindex_page_bytes_respects_custom_geometry_and_config_validates_z_cpu():
+    custom_geometry = replace(G, num_key_value_heads=4, head_dim=128, num_hidden_layers=16)
+    layer_bytes = isoindex_target_layer_page_bytes(world_size=1, lsb_bits=4, geometry=custom_geometry)
+    expected_main = 2 * 128 * 4 * 128
+    expected_idx = 32 * (32 + 64 + 2)
+    assert layer_bytes == expected_main + expected_idx
+    assert isoindex_total_page_bytes(
+        world_size=1, lsb_bits=4, include_classic_mtp_draft=False, geometry=custom_geometry
+    ) == len(custom_geometry.qsa_layers) * layer_bytes
+
+    bootstrap_mod = _require_module("hyperflare_recipes.recipes.qwen38.bootstrap")
+    PreparationConfig = bootstrap_mod.PreparationConfig
+    for bad_z in (0.0, -1.0, float("nan"), float("inf"), True):
+        bad_params = replace(
+            RECIPE.parameters,
+            speculation=None,
+            vision=VisionParameters(image_concurrency=0, separable_encoder=True),
+            isoindex=IsoIndexParameters(enabled=True, precision="int6", z_param=bad_z),
+        )
+        with pytest.raises(ValueError, match="--isoindex-z must be a finite positive float"):
+            PreparationConfig(
+                parameters=bad_params,
+                geometry=G,
+                context=8192,
+                snapshot_budget_bytes=256 << 20,
+            )
+
+
+def test_isoindex_prefill_score_workspace_bytes_z_param_and_strided_benchmark_inputs_cpu():
+    # For z <= 3.0, b12x caps candidates at 32,768/row (1.44 MiB/row at 1M context):
+    # 192 rows * 1.44 MiB = 264 MiB > 256 MiB -> 264 MiB; 160 rows * 1.44 MiB = 220 MiB <= 256 MiB -> None.
+    assert qsa_sharded.isoindex_prefill_score_workspace_bytes(160, 1048576, z_param=1.0) is None
+    assert qsa_sharded.isoindex_prefill_score_workspace_bytes(160, 1048576, z_param=3.0) is None
+    # For z > 3.0, b12x uncaps candidates to max_groups = 262,144 (4 MiB/row at 1M context):
+    # 160 rows * 4 MiB = 640 MiB -> clamped to SM120_PREFILL_SCORE_WORKSPACE_BYTES (520 MiB).
+    assert (
+        qsa_sharded.isoindex_prefill_score_workspace_bytes(160, 1048576, z_param=3.5)
+        == qsa_sharded.SM120_PREFILL_SCORE_WORKSPACE_BYTES
+    )
+    assert (
+        qsa_sharded.isoindex_prefill_score_workspace_bytes(256, 1048576, z_param=4.0)
+        == qsa_sharded.SM120_PREFILL_SCORE_WORKSPACE_BYTES
+    )
+    assert (
+        qsa_sharded.isoindex_prefill_score_workspace_bytes(256, 1048576, z_param=1.0)
+        < qsa_sharded.SM120_PREFILL_SCORE_WORKSPACE_BYTES
+    )
+
+    # QSABenchmarkInputs preserves strided projected_index and 1-axis rope_positions views.
+    page_size, batch, rows, pages = 128, 2, 4, 8
+    context = pages * page_size
+    caps = SimpleNamespace(
+        max_batch=batch,
+        main_page_size=page_size,
+        max_seq_len=context,
+        num_main_cache_pages=pages,
+        num_compressed_cache_pages=pages,
+        max_speculative_tokens=0,
+        raw_ring_capacity=4,
+    )
+    projected_index = torch.zeros((rows, 640), dtype=torch.bfloat16)
+    rope_3 = torch.full((rows, 3), -1, dtype=torch.int64)
+    binding = {
+        "main_k_cache": torch.zeros((1, page_size, 2, 256), dtype=torch.float8_e4m3fn),
+        "main_v_cache": torch.zeros((1, page_size, 2, 256), dtype=torch.float8_e4m3fn),
+        "isoindex_msb": torch.zeros((1, 32, 32), dtype=torch.uint8),
+        "isoindex_lsb": torch.zeros((1, 32, 64), dtype=torch.uint8),
+        "isoindex_scale": torch.zeros((1, 32), dtype=torch.float16),
+        "raw_k_ring": torch.zeros((batch, 4, 128), dtype=torch.bfloat16),
+        "raw_logical_positions": torch.full((batch, 4), -1, dtype=torch.int64),
+        "raw_rope_positions": torch.full((batch, 4, 1), -1, dtype=torch.int64),
+        "raw_interval_start_positions": torch.full((batch,), -1, dtype=torch.int64),
+        "main_block_table": torch.full((batch, pages), -1, dtype=torch.int32),
+        "compressed_block_table": torch.full((batch, pages), -1, dtype=torch.int32),
+        "raw_state_slot_ids": torch.full((batch,), -1, dtype=torch.int64),
+        "index_q_norm_weight": torch.zeros((128,), dtype=torch.float32),
+        "index_k_norm_weight": torch.zeros((128,), dtype=torch.float32),
+        "rope_cos": torch.ones((context, 32), dtype=torch.float32),
+        "rope_sin": torch.zeros((context, 32), dtype=torch.float32),
+        "k_descale": torch.ones((1,), dtype=torch.float32),
+        "v_descale": torch.ones((1,), dtype=torch.float32),
+        "gauge": object(),
+        "tables": object(),
+    }
+    dynamic = {
+        "query": torch.zeros((rows, 16, 256), dtype=torch.bfloat16),
+        "index_query": projected_index[:, :512].view(rows, 4, 128),
+        "raw_index_key": projected_index[:, 512:],
+        "request_ids": torch.full((rows,), -1, dtype=torch.int64),
+        "query_positions": torch.full((rows,), -1, dtype=torch.int64),
+        "rope_positions": rope_3[:, :1],
+        "query_start_loc": torch.zeros((batch + 1,), dtype=torch.int32),
+        "sequence_lengths": torch.zeros((batch,), dtype=torch.int32),
+        "num_accepted_tokens": torch.zeros((batch,), dtype=torch.int32),
+        "is_prefilling": torch.zeros((batch,), dtype=torch.bool),
+    }
+    fixture = QSABenchmarkInputs(caps, binding, dynamic)
+    assert fixture.dynamic["index_query"].stride() == (640, 128, 1)
+    assert fixture.dynamic["raw_index_key"].stride() == (640, 1)
+    assert fixture.dynamic["rope_positions"].stride() == (3, 1)
+
+
+def test_prepared_attention_isoindex_cache_only_and_sharded_contracts_cpu(monkeypatch):
+    import hyperflare_recipes.recipes.qwen38.attention as attn_mod
+    import hyperflare_recipes.recipes.qwen38.isoindex as iso_mod
+
+    recorded_plans: list[dict] = []
+    recorded_requests: list[dict] = []
+    recorded_prep_runs: list[dict] = []
+
+    class _FakePlan:
+        def __init__(self, caps, invocation, override):
+            self.caps = caps
+            self.invocation = invocation
+            self.override = override
+            self.query = SimpleNamespace(max_speculative_tokens=caps["max_speculative_tokens"])
+
+        def request(self, **kwargs):
+            recorded_requests.append(kwargs)
+            return kwargs
+
+    fake_iso = SimpleNamespace(
+        Caps=lambda **kw: kw,
+        IsoIndexConfig=lambda **kw: SimpleNamespace(**kw),
+        IsoIndexGauge=SimpleNamespace(from_validated=lambda **kw: SimpleNamespace(**kw)),
+        IsoIndexTables=lambda **kw: SimpleNamespace(**kw),
+        invocation_from_tensors=lambda caps, **ops: ops,
+        plan=lambda caps, invocation, override=None: (
+            recorded_plans.append({"caps": caps, "override": override})
+            or _FakePlan(caps, invocation, override)
+        ),
+    )
+
+    class _FakeWriterPlan:
+        def request(self, **kwargs):
+            return kwargs
+
+    class _FakeProjection:
+        def __init__(self, *_a, **_kw):
+            pass
+
+    class _FakeSharded:
+        overlap = False
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+    monkeypatch.setattr(attn_mod, "b12x_isoindex_module", lambda: fake_iso)
+    monkeypatch.setattr(iso_mod, "b12x_isoindex_module", lambda: fake_iso)
+    monkeypatch.setattr(attn_mod, "UnquantizedProjection", _FakeProjection)
+    monkeypatch.setattr(attn_mod, "PreparedShardedQSA", _FakeSharded)
+    monkeypatch.setattr(attn_mod, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attn_mod, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attn_mod, "persistent_copy", lambda t: t)
+    monkeypatch.setattr(attn_mod, "planned_scratch", lambda *_a, **_kw: torch.empty(1, dtype=torch.uint8))
+    monkeypatch.setattr(attn_mod, "prime_owners", lambda *args: args)
+    monkeypatch.setattr(attn_mod.paged_kv_write, "Caps", lambda **kw: kw)
+    monkeypatch.setattr(attn_mod.paged_kv_write, "plan", lambda *_a, **_kw: _FakeWriterPlan())
+    monkeypatch.setattr(attn_mod.ParallelProjections, "supports", staticmethod(lambda *_a: False))
+
+    def _build_attention(*, tokens, batch, context, cache_only, use_sharded, single_token_per_request, z_param=1.0):
+        recorded_plans.clear()
+        recorded_requests.clear()
+        recorded_prep_runs.clear()
+        q_heads, kv_heads, hidden = 8, 2, 128
+        state = _fake_isoindex_qsa_state(pages=context // 128, slots=batch + 1, lsb_bits=4, position_axes=1, kv_heads=kv_heads)
+        metadata = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device="cpu", page_size=128, isoindex=True)
+        scratch = attn_mod.QSAScratch.allocate(tokens, torch.device("cpu"), q_heads=q_heads, kv_heads=kv_heads, hidden_size=hidden)
+        source = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+        module = SimpleNamespace(
+            config=SimpleNamespace(rms_norm_eps=1e-6),
+            q_norm=torch.nn.RMSNorm(256, eps=1e-6),
+            k_norm=torch.nn.RMSNorm(256, eps=1e-6),
+            indexer=SimpleNamespace(
+                q_layernorm=SimpleNamespace(weight=torch.zeros(128)),
+                k_layernorm=SimpleNamespace(weight=torch.zeros(128)),
+            ),
+        )
+        rotary = SimpleNamespace(cos=torch.ones((context, 32)), sin=torch.zeros((context, 32)))
+        weights = {
+            "qkv_proj": torch.zeros((q_heads * 512 + 2 * kv_heads * 256, hidden), dtype=torch.bfloat16),
+            "indexer.index_qk_proj": torch.zeros((640, hidden), dtype=torch.bfloat16),
+            "o_proj": torch.zeros((hidden, q_heads * 256), dtype=torch.bfloat16),
+        }
+        gauge = SimpleNamespace(
+            mu_k_nope=torch.zeros(64),
+            gq_rope=torch.ones(64),
+            gk_rope=torch.ones(64),
+            GQ_nope=torch.eye(64),
+            GK_nope=torch.eye(64),
+            rad128=torch.ones(128),
+        )
+        tables = SimpleNamespace(lut=torch.zeros(64), sub_thresh=torch.zeros(16))
+        attn = attn_mod.PreparedAttention(
+            module,
+            weights,
+            source,
+            scratch,
+            state,
+            metadata,
+            rotary,
+            session=SimpleNamespace(),
+            name="test_attn",
+            cache_only=cache_only,
+            shard=SimpleNamespace(rank=0, world_size=2 if use_sharded else 1),
+            qsa_gather_runtime=SimpleNamespace() if use_sharded else None,
+            qsa_shard_mode="group" if use_sharded else None,
+            isoindex_gauge=gauge,
+            isoindex_tables=tables,
+            isoindex_z=z_param,
+            single_token_per_request=single_token_per_request,
+        )
+        return attn
+
+    # 1. cache_only IsoIndex uses score_workspace_bytes=1, pinned override, no benchmark_call,
+    #    and prepare() invokes run_for_preparation(..., cache_only=True).
+    attn_cache = _build_attention(
+        tokens=512, batch=1, context=1024, cache_only=True, use_sharded=False, single_token_per_request=False
+    )
+    assert attn_cache.isoindex_single_token is False
+    assert recorded_plans[0]["caps"]["score_workspace_bytes"] == 1
+    assert recorded_plans[0]["override"].backend == "cutedsl"
+    assert recorded_plans[0]["override"].sparse_gqa_direct_kv_warps == 2
+    assert "benchmark_call" not in recorded_requests[0]
+
+    fake_mat = SimpleNamespace(
+        scratch_specs=lambda: (),
+        bind_for_preparation=lambda **kw: kw,
+        run_for_preparation=lambda binding, **dyn: recorded_prep_runs.append(dyn),
+    )
+    prepared_call = recorded_requests[0]["prepare_call"](fake_mat)
+    prepared_call.run()
+    assert recorded_prep_runs[0]["cache_only"] is True
+
+    # 2. Sharded decode forces single_token_per_request=False on self.plan (avoiding dead commit_prep).
+    attn_sharded = _build_attention(
+        tokens=4, batch=4, context=1024, cache_only=False, use_sharded=True, single_token_per_request=True
+    )
+    assert attn_sharded.isoindex_single_token is False
+    assert recorded_plans[0]["caps"]["single_token_per_request"] is False
+    assert recorded_plans[0]["override"] is None
+    assert "benchmark_call" in recorded_requests[0]
+
+    # 3. Unsharded decode keeps single_token_per_request=True.
+    attn_unsharded = _build_attention(
+        tokens=4, batch=4, context=1024, cache_only=False, use_sharded=False, single_token_per_request=True
+    )
+    assert attn_unsharded.isoindex_single_token is True
+    assert recorded_plans[0]["caps"]["single_token_per_request"] is True
+
+    # 4. Unsharded prefill forwards z_param > 3.0 to isoindex_prefill_score_workspace_bytes.
+    _build_attention(
+        tokens=256, batch=1, context=1048576, cache_only=False, use_sharded=False,
+        single_token_per_request=False, z_param=4.0,
+    )
+    assert recorded_plans[0]["caps"]["score_workspace_bytes"] == qsa_sharded.SM120_PREFILL_SCORE_WORKSPACE_BYTES
+
+
+def test_prepared_sharded_qsa_isoindex_runtime_contracts_cpu(monkeypatch):
+    import hyperflare_recipes.recipes.qwen38.qsa_sharded as sharded_mod
+
+    # 1. run_select forwards return_scores and sentinel tensors in both row and group modes.
+    select_calls: list[dict] = []
+    fake_runner = SimpleNamespace(
+        select_groups=lambda binding, **kw: (
+            select_calls.append(kw)
+            or SimpleNamespace(
+                group_ids=torch.arange(kw["index_query"].shape[0] * 512, dtype=torch.int32).view(-1, 512),
+                scores=torch.ones((kw["index_query"].shape[0], 512), dtype=torch.float32),
+            )
+        )
+    )
+    monkeypatch.setattr(sharded_mod, "b12x_isoindex_module", lambda: fake_runner)
+    monkeypatch.setattr(sharded_mod, "bind_qsa_plan", lambda plan, **kw: SimpleNamespace(plan=plan, **kw))
+
+    def _make_sharded_stub(mode: str, *, tokens: int, local_rows: int, world_size: int = 2):
+        obj = object.__new__(sharded_mod.PreparedShardedQSA)
+        obj.mode = mode
+        obj.tokens = tokens
+        obj.local_rows = local_rows
+        obj.world_size = world_size
+        obj.q_heads = 8
+        obj.batch = 2
+        obj.table_width = 8
+        obj.page_groups = 32
+        obj.is_isoindex = True
+        obj.isoindex_lsb_bits = 4
+        obj.isoindex_position_axes = 1
+        obj.has_iso_sentinels = True
+        obj.common_constant_names = sharded_mod._ISOINDEX_COMMON_CONSTANT_NAMES
+        obj.cache_mutable_fields = sharded_mod._ISOINDEX_CACHE_MUTABLE_FIELDS
+        obj.cache_read_names = ("main_block_table",)
+        obj.dynamic_fields = sharded_mod._FULL_DYNAMIC_FIELDS + (
+            "iso_request_ids", "iso_query_positions", "iso_sequence_lengths", "iso_raw_state_slot_ids"
+        )
+        obj.select_plan = SimpleNamespace()
+        obj.inactive_raw_slots = torch.full((2,), -1, dtype=torch.int64)
+        obj.rank_tensor = torch.tensor([0], dtype=torch.int64)
+        obj.select_workspace_bytes = 64
+        obj.send_shape = (local_rows, sharded_mod.PREFILL_GATHER_COLUMNS if mode == "row" else sharded_mod.DECODE_GATHER_COLUMNS)
+        obj.handle = 999
+        obj.stream_handle = 0
+        obj.row_indices = torch.tensor([0, 2], dtype=torch.int64) if mode == "row" else None
+        return obj
+
+    common = [torch.zeros(1) for _ in sharded_mod._ISOINDEX_COMMON_CONSTANT_NAMES]
+    iso_req = torch.tensor([0, 2], dtype=torch.int64)
+    iso_pos = torch.tensor([10, 0], dtype=torch.int64)
+    iso_seq = torch.tensor([12, 0, 0], dtype=torch.int32)
+    tail = [
+        torch.zeros((2, 4), dtype=torch.int32),
+        torch.zeros((2, 4), dtype=torch.int32),
+        torch.zeros((2, 8, 256), dtype=torch.bfloat16),
+        torch.zeros((2, 2051), dtype=torch.int32),
+        torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+        torch.tensor([0, -1], dtype=torch.int64),
+        torch.tensor([10, -1], dtype=torch.int64),
+        torch.zeros((2, 1), dtype=torch.int64),
+        torch.tensor([12, 0], dtype=torch.int32),
+        iso_req,
+        iso_pos,
+        iso_seq,
+    ]
+
+    row_obj = _make_sharded_stub("row", tokens=4, local_rows=2)
+    send_row = torch.zeros(row_obj.send_shape, dtype=torch.bfloat16)
+    row_obj.run_select(common + tail, send_row, torch.zeros(64, dtype=torch.uint8))
+    assert select_calls[-1]["return_scores"] is False
+    assert select_calls[-1]["iso_request_ids"] is iso_req
+    assert select_calls[-1]["iso_query_positions"] is iso_pos
+    assert select_calls[-1]["iso_sequence_lengths"] is iso_seq
+    assert send_row.view(torch.int32).tolist() == [list(range(512)), list(range(512, 1024))]
+
+    # group mode forwards return_scores=True and invokes _pack_group_candidates_kernel.
+    pack_called = []
+    monkeypatch.setattr(
+        sharded_mod,
+        "_pack_group_candidates_kernel",
+        { (2,): lambda *a, **kw: pack_called.append((a, kw)) },
+    )
+    grp_obj = _make_sharded_stub("group", tokens=2, local_rows=2)
+    send_grp = torch.zeros(grp_obj.send_shape, dtype=torch.bfloat16)
+    grp_obj.run_select(common + tail, send_grp, torch.zeros(64, dtype=torch.uint8))
+    assert select_calls[-1]["return_scores"] is True
+    assert select_calls[-1]["iso_request_ids"] is iso_req
+    assert len(pack_called) == 1
+    assert pack_called[0][1]["PAGE_GROUPS"] == 32
+
+    # 2. start_group_selection allocates IsoIndex sentinel aux_buffers, slices 1-axis rope, and retains keepalive.
+    async_calls: list[tuple] = []
+    monkeypatch.setattr(
+        sharded_mod,
+        "_qsa_group_select_async_op",
+        lambda *args: async_calls.append(args),
+    )
+    metadata = QSAMetadata.allocate(tokens=2, batch=2, context=1024, device="cpu", page_size=128, isoindex=True)
+    constants = {name: torch.zeros(1) for name in sharded_mod._ISOINDEX_COMMON_CONSTANT_NAMES}
+    source = torch.zeros((2, 128), dtype=torch.bfloat16)
+    projected_index = torch.zeros((2, 640), dtype=torch.bfloat16)
+    proj_qkv, pending = grp_obj.start_group_selection(source, projected_index, metadata, constants, 128)
+    assert proj_qkv is None
+    assert len(async_calls) == 1
+    _, _, cache_reads, _, select_reads, aux_ws, aux_buffers, *_ = async_calls[0]
+    assert aux_ws.numel() == 128
+    # 6 base buffers + 3 IsoIndex sentinel buffers (TP2 fuses merge+expand so no merged_ids buffer).
+    assert len(aux_buffers) == 9
+    assert tuple(aux_buffers[6].shape) == (2,)
+    assert tuple(aux_buffers[7].shape) == (2,)
+    assert tuple(aux_buffers[8].shape) == (3,)
+    # 1-axis rope_positions in select_reads (index n_common + 4).
+    assert tuple(select_reads[len(sharded_mod._ISOINDEX_COMMON_CONSTANT_NAMES) + 4].shape) == (2, 1)
+    # iso_cache_tail is forwarded in cache_reads and pinned in keepalive.
+    assert metadata.iso_raw_state_slot_ids is cache_reads[-1]
+    keepalive = pending[4]
+    assert any(t is metadata.iso_raw_state_slot_ids for t in keepalive)
+
+    # 3. select_row_runtime forwards local row-indexed IsoIndex sentinels into _qsa_select_sharded_op.
+    row_select_calls: list[list[torch.Tensor]] = []
+    monkeypatch.setattr(sharded_mod, "_qsa_cache_only_op", lambda *args: None)
+    monkeypatch.setattr(sharded_mod, "_qsa_select_sharded_op", lambda reads, send, ws, handle: row_select_calls.append(reads))
+    meta_row = QSAMetadata.allocate(tokens=4, batch=2, context=1024, device="cpu", page_size=128, isoindex=True)
+    meta_row.iso_request_ids.copy_(torch.tensor([0, 1, 2, 0], dtype=torch.int64))
+    meta_row.iso_query_positions.copy_(torch.tensor([10, 20, 30, 40], dtype=torch.int64))
+    bindings = {
+        **constants,
+        "main_block_table": meta_row.main_block_table,
+        "compressed_block_table": meta_row.compressed_block_table,
+        "raw_state_slot_ids": meta_row.raw_state_slot_ids,
+        "output": torch.zeros((4, 8, 256), dtype=torch.bfloat16),
+        "selected_positions": torch.zeros((4, 2051), dtype=torch.int32),
+    }
+    dynamic = {
+        "query": torch.zeros((4, 8, 256), dtype=torch.bfloat16),
+        "index_query": torch.zeros((4, 4, 128), dtype=torch.bfloat16),
+        "raw_index_key": torch.zeros((4, 128), dtype=torch.bfloat16),
+        "request_ids": meta_row.request_ids,
+        "query_positions": meta_row.query_positions,
+        "rope_positions": meta_row.rope_positions[:, :1],
+        "sequence_lengths": meta_row.sequence_lengths,
+        "query_start_loc": meta_row.query_start_loc,
+        "num_accepted_tokens": meta_row.num_accepted_tokens,
+        "is_prefilling": meta_row.is_prefilling,
+        "iso_request_ids": meta_row.iso_request_ids,
+        "iso_query_positions": meta_row.iso_query_positions,
+        "iso_sequence_lengths": meta_row.iso_sequence_lengths,
+        "iso_raw_state_slot_ids": meta_row.iso_raw_state_slot_ids,
+    }
+    row_obj.select_row_runtime(torch.zeros((4, 128), dtype=torch.bfloat16), bindings, dynamic, 128)
+    assert len(row_select_calls) == 1
+    sel_reads = row_select_calls[0]
+    assert sel_reads[-3].tolist() == [0, 2]
+    assert sel_reads[-2].tolist() == [10, 30]
+    assert sel_reads[-1] is meta_row.iso_sequence_lengths
+
+
+@pytest.mark.parametrize("capability", [120, 121])
+def test_isoindex_triton_kernels_compile_offline_sm120_and_sm121(capability):
+    triton_compiler = pytest.importorskip("triton.compiler")
+    backends = pytest.importorskip("triton.backends.compiler")
+    from hyperflare_recipes.recipes.qwen38 import decoder_state, speculative_state, state as state_mod
+
+    target = backends.GPUTarget("cuda", capability, 32)
+    options = {"num_warps": 4}
+
+    # 1. _prepare_group_inputs_kernel across sentinel modes, batch=1/64, rows=1/128, TP2/TP4.
+    for emit_sentinels, rows, batch, world in (
+        (True, 1, 1, 2),
+        (True, 128, 64, 4),
+        (False, 64, 64, 2),
+    ):
+        sig = {
+            "FullTable": "*i32", "HalfTable": "*i32", "RequestIds": "*i64",
+            "QueryPositions": "*i64", "SeqLengths": "*i32", "Rank": "*i64",
+            "LocalPositions": "*i64", "LocalSeqLengths": "*i32", "GlobalEligible": "*i32",
+            "IsoReq": "*i64", "IsoPos": "*i64", "IsoSeqLengths": "*i32",
+            "full_stride": "i32", "half_stride": "i32",
+        }
+        consts = {
+            "HALF_WIDTH": 4096 // world, "TILES": 4096 // (world * 256),
+            "BATCH": batch, "ROWS": rows, "BLOCK_T": 256,
+            "BLOCK_R": rows, "BLOCK_B": batch, "PAGE_GROUPS": 32,
+            "WORLD": world, "EMIT_ISO_SENTINELS": emit_sentinels,
+        }
+        compiled = triton_compiler.compile(
+            triton_compiler.ASTSource(fn=qsa_sharded._prepare_group_inputs_kernel, signature=sig, constexprs=consts),
+            target=target,
+            options=options,
+        )
+        assert compiled.asm["ptx"]
+
+    # 2. decoder_state._metadata with PAGE_SIZE=128 and HAS_ISOINDEX=True.
+    meta_sig = {
+        "Slots": "*i32", "Live": "*i32", "Lengths": "*i32", "Pending": "*i64",
+        "Positions": "*i64", "Active": "*i1", "Delta": "*i64", "Tokens": "*i64",
+        "InputRope": "*i64", "Cu": "*i32", "ConvSlots": "*i64", "Fresh": "*i1",
+        "StateIndices": "*i64", "Initial": "*i64", "Final": "*i64",
+        "Checkpoint": "*i64", "Offset": "*i32", "NumSeqs": "*i32", "NumTokens": "*i32",
+        "RequestIds": "*i64", "QueryPositions": "*i64", "Rope": "*i64",
+        "SequenceLengths": "*i32", "SlotMapping": "*i64", "PhysicalPages": "*i32",
+        "PackedPages": "*i32", "IsPrefilling": "*i1", "StateRows": "*i64",
+        "RawSlots": "*i64", "IsoRequestIds": "*i64", "IsoQueryPositions": "*i64",
+        "IsoSequenceLengths": "*i32", "IsoRawSlots": "*i64",
+    }
+    meta_consts = {
+        "ROWS": 4, "TOKENS": 4, "PAGES": 64, "DELTA_STRIDE": 1, "PREFILL": False,
+        "BLOCK": 128, "SLOTS": 4, "HAS_INPUT_ROPE": False, "PAGE_SIZE": 128, "HAS_ISOINDEX": True,
+    }
+    assert triton_compiler.compile(
+        triton_compiler.ASTSource(fn=decoder_state._metadata, signature=meta_sig, constexprs=meta_consts),
+        target=target,
+        options=options,
+    ).asm["ptx"]
+
+    # 3. speculative_state._verification_metadata with PAGE_SIZE=128 and HAS_ISOINDEX=True.
+    ver_sig = {
+        "Slots": "*i32", "Live": "*i32", "Active": "*i1", "Positions": "*i64",
+        "Pending": "*i64", "Candidates": "*i64", "PreviousAccepted": "*i32",
+        "Delta": "*i64", "Tokens": "*i64", "Cu": "*i32", "ConvSlots": "*i64",
+        "Fresh": "*i1", "StateIndices": "*i64", "Accepted": "*i32",
+        "NumSeqs": "*i32", "NumTokens": "*i32", "RequestIds": "*i64",
+        "QueryPositions": "*i64", "Rope": "*i64", "SequenceLengths": "*i32",
+        "SlotMapping": "*i64", "PhysicalPages": "*i32", "PackedPages": "*i32",
+        "Limits": "*i32", "StateRows": "*i64", "RawSlots": "*i64",
+        "IsoRequestIds": "*i64", "IsoQueryPositions": "*i64",
+        "IsoSequenceLengths": "*i32", "IsoRawSlots": "*i64",
+    }
+    ver_consts = {
+        "LIMITED": True, "ROWS": 4, "ROWS_P2": 4, "WIDTH": 6, "TOKENS": 24,
+        "CANDIDATE_STRIDE": 8, "PAGES": 64, "DELTA_STRIDE": 1, "BLOCK": 128,
+        "SLOTS": 4, "PAGE_SIZE": 128, "HAS_ISOINDEX": True,
+    }
+    assert triton_compiler.compile(
+        triton_compiler.ASTSource(fn=speculative_state._verification_metadata, signature=ver_sig, constexprs=ver_consts),
+        target=target,
+        options=options,
+    ).asm["ptx"]
+
+    # 4. state._checkpoint_raw (AXES=1 and 3) and state._checkpoint_pages (PAGE_SIZE=128).
+    raw_sig = {
+        "Pointers": "*i64", "Backing": "*u8", "Sources": "*i64", "Destinations": "*i64",
+        "Operations": "*i32", "Expected": "*i64", "Count": "*i32", "Errors": "*i32",
+        "Requests": "*i64", "RawSlots": "*i64",
+    }
+    for axes in (1, 3):
+        raw_consts = {
+            "ROW_BYTES": 65536, "ELEMENTS": 4 * axes, "RING": 4, "FIELD": 2,
+            "DRAFT": False, "BLOCK": 16, "LIVE": 4, "AXES": axes,
+        }
+        assert triton_compiler.compile(
+            triton_compiler.ASTSource(fn=state_mod._checkpoint_raw, signature=raw_sig, constexprs=raw_consts),
+            target=target,
+            options=options,
+        ).asm["ptx"]
+
+    page_sig = {
+        "Pointers": "*i64", "Backing": "*u8", "Tables": "*i32", "Sources": "*i64",
+        "Destinations": "*i64", "Operations": "*i32", "Expected": "*i64",
+        "Count": "*i32", "Errors": "*i32", "Requests": "*i64", "RawSlots": "*i64",
+    }
+    page_consts = {
+        "ROW_BYTES": 65536, "ELEMENTS": 1024, "TABLE_WIDTH": 64, "DRAFT_PART": -1,
+        "BLOCK": 1024, "LIVE": 4, "PAGE_SIZE": 128,
+    }
+    assert triton_compiler.compile(
+        triton_compiler.ASTSource(fn=state_mod._checkpoint_pages, signature=page_sig, constexprs=page_consts),
+        target=target,
+        options=options,
+    ).asm["ptx"]

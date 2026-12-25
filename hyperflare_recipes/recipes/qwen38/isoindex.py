@@ -210,12 +210,14 @@ def lsb_bits_for_mode(mode: str | None) -> int | None:
     raise ValueError(f"unsupported IsoIndex mode {mode!r}; expected one of {ISOINDEX_MODES}")
 
 
-def isoindex_target_layer_page_bytes(*, world_size: int, lsb_bits: int) -> int:
-    """Exact per-page bytes for one Qwen4-35B-A3B target QSA layer with IsoIndex (128 tok/page)."""
+def isoindex_target_layer_page_bytes(
+    *, world_size: int, lsb_bits: int, geometry: QwenGeometry = QWEN4_35B_GEOMETRY
+) -> int:
+    """Exact per-page bytes for one target QSA layer with IsoIndex (128 tok/page)."""
     if lsb_bits not in (2, 4):
         raise ValueError(f"unsupported IsoIndex lsb_bits {lsb_bits!r}; expected 2 or 4")
-    local_kv_heads = max(1, QWEN4_35B_GEOMETRY.num_key_value_heads // world_size)
-    main_kv_page_nbytes = 2 * ISOINDEX_PAGE_TOKENS * local_kv_heads * QWEN4_35B_GEOMETRY.head_dim
+    local_kv_heads = max(1, geometry.num_key_value_heads // world_size)
+    main_kv_page_nbytes = 2 * ISOINDEX_PAGE_TOKENS * local_kv_heads * geometry.head_dim
     groups_per_page = ISOINDEX_PAGE_TOKENS // 4
     lsb_bytes_per_group = 64 if lsb_bits == 4 else 32
     isoindex_page_nbytes = groups_per_page * (32 + lsb_bytes_per_group + 2)
@@ -231,7 +233,7 @@ def isoindex_total_page_bytes(
 ) -> int:
     """Total per-rank bytes per 128-token KV page across all target QSA layers (plus optional MTP draft)."""
     target_bytes = len(geometry.qsa_layers) * isoindex_target_layer_page_bytes(
-        world_size=world_size, lsb_bits=lsb_bits
+        world_size=world_size, lsb_bits=lsb_bits, geometry=geometry
     )
     if not include_classic_mtp_draft:
         return target_bytes
@@ -302,6 +304,11 @@ def isoindex_state_row_delta(
 
 def _is_finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def is_valid_isoindex_z(value: Any) -> bool:
+    """Return True iff ``value`` is a finite positive real scalar (excluding ``bool``)."""
+    return _is_finite_number(value) and float(value) > 0.0
 
 
 def _effective_context_tokens(context: ParameterContext) -> int | None:
@@ -409,7 +416,7 @@ class IsoIndexParameters(ParameterGroup):
             raise UsageError(
                 f"--isoindex-precision must be one of {ISOINDEX_PRECISIONS}, got {self.precision!r}"
             )
-        if not _is_finite_number(self.z_param) or float(self.z_param) <= 0.0:
+        if not is_valid_isoindex_z(self.z_param):
             raise UsageError("--isoindex-z must be a finite positive float")
         if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
             raise UsageError("--isoindex requires SM120/SM121 GPUs")
@@ -747,6 +754,7 @@ __all__ = [
     "QSAPageFieldSpec",
     "b12x_isoindex_module",
     "bind_qsa_plan",
+    "is_valid_isoindex_z",
     "isoindex_sentinels",
     "isoindex_state_row_delta",
     "isoindex_target_layer_page_bytes",

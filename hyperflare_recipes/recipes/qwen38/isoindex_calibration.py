@@ -727,7 +727,9 @@ def _run_export_time_calibration(
     cal_chunk = max(CALIBRATION_PAGE_SIZE, (cal_chunk // CALIBRATION_PAGE_SIZE) * CALIBRATION_PAGE_SIZE)
     cal_capacity = 4
     local_kv_heads = max(1, g.num_key_value_heads // shard.world_size)
-    has_steering = getattr(weights, "steering", None) is not None
+    steering = getattr(weights, "steering", None)
+    has_steering = steering is not None
+    steering_hex = None if steering is None else steering.sha256.hex()
     rms_norm_eps = float(weights.tree.config.text_config.rms_norm_eps)
     comp_page_groups = CALIBRATION_PAGE_SIZE // GROUP_SIZE  # 16 groups/page
 
@@ -750,8 +752,6 @@ def _run_export_time_calibration(
         cal_session = None
         cal_decoder = None
         try:
-            steering = getattr(weights, "steering", None)
-            steering_hex = None if steering is None else steering.sha256.hex()
             online_mxfp8 = bool(getattr(config, "online_mxfp8", False))
             with b12x_autotune_effort("off"):
                 cal_session = preparation_session(
@@ -885,7 +885,7 @@ def _run_export_time_calibration(
                 cal_scratch = None
 
             # Attach zero-overhead capture observers on rank 0 across all QSA layers.
-            active_chunk: dict[str, int] = {"s0": 0, "length": 0, "q_min": 0}
+            active_chunk_queries: dict[str, torch.Tensor | None] = {"idx": None, "pos": None}
             captured_q: dict[int, list[torch.Tensor]] = {li: [] for li in g.qsa_layers}
             if shard.rank == 0:
                 for li in g.qsa_layers:
@@ -894,16 +894,10 @@ def _run_export_time_calibration(
 
                     def _make_observer(layer_idx: int, norm_w: torch.Tensor):
                         def _observer(index_query: torch.Tensor, _metadata) -> None:
-                            rel_idx = select_strided_query_indices(
-                                active_chunk["s0"],
-                                active_chunk["length"],
-                                q_min_pos=active_chunk["q_min"],
-                                q_stride=q_stride,
-                            )
-                            if not rel_idx:
+                            idx_t = active_chunk_queries["idx"]
+                            pos_t = active_chunk_queries["pos"]
+                            if idx_t is None or pos_t is None:
                                 return
-                            idx_t = torch.tensor(rel_idx, dtype=torch.long, device=index_query.device)
-                            pos_t = idx_t + active_chunk["s0"]
                             iq_sub = index_query.index_select(0, idx_t)
                             iq_post = apply_index_query_norm_rope(
                                 iq_sub,
@@ -969,15 +963,25 @@ def _run_export_time_calibration(
                         cal_inputs.query_lengths[0] = chunk_len
 
                         cal_sequence.add_(1)
-                        active_chunk["s0"] = s0
-                        active_chunk["length"] = chunk_len
-                        active_chunk["q_min"] = doc_q_min
+                        if shard.rank == 0:
+                            rel_idx = select_strided_query_indices(
+                                s0, chunk_len, q_min_pos=doc_q_min, q_stride=q_stride
+                            )
+                            if rel_idx:
+                                idx_t = torch.tensor(rel_idx, dtype=torch.long, device=device)
+                                active_chunk_queries["idx"] = idx_t
+                                active_chunk_queries["pos"] = idx_t + s0
+                            else:
+                                active_chunk_queries["idx"] = None
+                                active_chunk_queries["pos"] = None
 
                         runtime = cal_state.begin_runtime()
                         cal_decoder.ple.embedding_lookup.publish(runtime.ple)
                         stager.stage_into_table(table, num_tokens=chunk_len)
                         cal_decoder(runtime)
                         del runtime
+                        active_chunk_queries["idx"] = None
+                        active_chunk_queries["pos"] = None
 
                     err = int(cal_requests.error_code[0].item())
                     consumed = int(cal_requests.consumed_tokens[0].item())

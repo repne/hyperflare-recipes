@@ -250,7 +250,7 @@ compiled `TP=1` `32K–256K` `NIAH-S`/`NIAH-MV`/`RULER-VT` (`59/60` checks vs.
 `58/60` baseline), and `TP=1` `scored_prefill4096` (`compile_decoder=False`)
 teacher-forced perplexity across `655,352` held-out tokens (`ΔPPL = -0.0528%`
 for `int6`, `-0.0222%` for `int4` at `pos >= 4,096`). End-to-end
-`ignition export` / `flare run` serving, `TP=2 MTP-5`, `TP=4`, DFlash2 and
+`ignition export` / `flare run` serving, `SM121`, `TP=2 MTP-5`, `TP=4`, DFlash2 and
 Tether speculation with `--isoindex`, multimodal (`language_model_only=False`),
 and `z != 1.0` sweeps remain unrun.
 

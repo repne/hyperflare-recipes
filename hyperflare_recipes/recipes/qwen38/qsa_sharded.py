@@ -190,8 +190,9 @@ def _prepare_group_inputs_kernel(
         r_offs = tl.arange(0, BLOCK_R)
         r_mask = r_offs < ROWS
         req = tl.load(RequestIds + r_offs, mask=r_mask, other=-1).to(tl.int64)
-        active = r_mask & (req >= 0)
-        pos = tl.load(QueryPositions + r_offs, mask=active, other=0).to(tl.int64)
+        in_batch = r_mask & (req >= 0) & (req < BATCH)
+        pos = tl.load(QueryPositions + r_offs, mask=in_batch, other=-1).to(tl.int64)
+        active = in_batch & (pos >= 0)
         seq_len = tl.load(SeqLengths + tl.where(active, req, 0), mask=active, other=0).to(tl.int64)
         g_elig = tl.where(active, tl.minimum(tl.maximum(pos + 1, 0) // 4, tl.maximum(seq_len, 0) // 4), 0)
         rem = g_elig % round_g
@@ -581,12 +582,15 @@ def sharded_score_workspace_bytes(select_rows: int, context: int, device: torch.
     return None
 
 
-def isoindex_prefill_score_workspace_bytes(select_rows: int, context: int) -> int | None:
+def isoindex_prefill_score_workspace_bytes(
+    select_rows: int, context: int, *, z_param: float = 1.0
+) -> int | None:
     """Size IsoIndex prefill scratch up to SM120's 520 MiB prefill workspace budget."""
     if select_rows <= DECODE_MAX_ROWS:
         return None
     max_groups = context // COMPRESS_RATIO
-    max_cands = min(max_groups, 32768)
+    # Matches b12x._scratch_layout: z_param > 3.0 disables the 32,768 candidate cap.
+    max_cands = max_groups if float(z_param) > 3.0 else min(max_groups, 32768)
     needed = select_rows * (max_groups * 4 + max_cands * 12)
     default_prefill_bytes = 256 << 20
     if needed <= default_prefill_bytes:
@@ -706,7 +710,9 @@ class PreparedShardedQSA:
         )
         if self.is_isoindex:
             iso_score_ws = (
-                isoindex_prefill_score_workspace_bytes(self.local_rows, self.select_context)
+                isoindex_prefill_score_workspace_bytes(
+                    self.local_rows, self.select_context, z_param=attention.isoindex_z
+                )
                 if mode == "row"
                 else None
             )

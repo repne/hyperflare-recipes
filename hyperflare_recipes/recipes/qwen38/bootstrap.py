@@ -85,7 +85,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
 from .draft_config import draft_spec
-from .isoindex import ISOINDEX_PAGE_TOKENS, IsoIndexQSAState, lsb_bits_for_mode
+from .isoindex import ISOINDEX_PAGE_TOKENS, IsoIndexQSAState, is_valid_isoindex_z, lsb_bits_for_mode
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE, tether_nvfp4_head
 from .attention import QSAState, RotaryTables
 from .decoder import (
@@ -318,6 +318,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.isoindex_enabled:
             if self.geometry is not QWEN4_35B_GEOMETRY:
                 raise ValueError("--isoindex is implemented for Qwen4-35B-A3B")
+            raw_z = getattr(getattr(self.parameters, "isoindex", None), "z_param", None)
+            if not is_valid_isoindex_z(raw_z):
+                raise ValueError("--isoindex-z must be a finite positive float")
         if self.device < 0 or not page_tokens <= self.context <= max_context or self.context % page_tokens:
             raise ValueError(
                 f"device must be nonnegative and context must be {page_tokens}-aligned in [{page_tokens},{max_context}]"
