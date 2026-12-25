@@ -21,14 +21,13 @@ from .isoindex import b12x_isoindex_module, bind_qsa_plan
 
 _CONTEXTS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
-_MUTABLE_BINDING_FIELDS = (
-    "compressed_k_cache", "raw_k_ring", "raw_logical_positions",
-    "raw_rope_positions", "raw_interval_start_positions", "output", "selected_positions",
-)
-_ISOINDEX_MUTABLE_BINDING_FIELDS = (
-    "isoindex_msb", "isoindex_lsb", "isoindex_scale",
+_RAW_AND_OUTPUT_MUTABLE_FIELDS = (
     "raw_k_ring", "raw_logical_positions",
     "raw_rope_positions", "raw_interval_start_positions", "output", "selected_positions",
+)
+_MUTABLE_BINDING_FIELDS = ("compressed_k_cache", *_RAW_AND_OUTPUT_MUTABLE_FIELDS)
+_ISOINDEX_MUTABLE_BINDING_FIELDS = (
+    "isoindex_msb", "isoindex_lsb", "isoindex_scale", *_RAW_AND_OUTPUT_MUTABLE_FIELDS,
 )
 
 

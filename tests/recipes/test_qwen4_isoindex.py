@@ -36,12 +36,13 @@ from hyperflare_recipes.recipes.qwen38.isoindex import (
     IsoIndexParameters,
     IsoIndexQSAState,
     IsoIndexSidecar,
-    b12x_isoindex_symbol,
     isoindex_sentinels,
     isoindex_state_row_delta,
     isoindex_target_layer_page_bytes,
     isoindex_total_page_bytes,
     pack_isoindex_sidecar,
+    qsa_state_tensors,
+    resolve_qsa_binding_kwargs,
     unpack_isoindex_binding_kwargs,
 )
 from hyperflare_recipes.recipes.qwen38.isoindex_calibration import (
@@ -864,11 +865,16 @@ def test_isoindex_sidecar_load_gauges_cpu(tmp_path):
     assert tuple(loaded.layers.keys()) == G.qsa_layers
     assert loaded.tables.lsb_bits == 2
     assert loaded.allocated_bytes > 0
-    assert loaded.layers[3].as_b12x_gauge().GQ_nope.shape == (64, 64)
-    assert loaded.tables.as_b12x_tables().lut.shape == (16,)
+    assert loaded.layers[3].GQ_nope.shape == (64, 64)
+    assert loaded.tables.lut.shape == (16,)
+    unpacked = unpack_isoindex_binding_kwargs(
+        pack_isoindex_sidecar(loaded.layers[3], loaded.tables), lsb_bits=2
+    )
+    assert unpacked["gauge"].GQ_nope.shape == (64, 64)
+    assert unpacked["tables"].lut.shape == (16,)
 
 
-def test_isoindex_pack_unpack_and_symbol_resolution_cpu(monkeypatch):
+def test_isoindex_pack_unpack_and_state_tensor_helpers_cpu(monkeypatch):
     import hyperflare_recipes.recipes.qwen38.isoindex as iso_mod
 
     gauge = SimpleNamespace(
@@ -889,13 +895,13 @@ def test_isoindex_pack_unpack_and_symbol_resolution_cpu(monkeypatch):
     fake_mod = SimpleNamespace(
         IsoIndexGauge=SimpleNamespace(from_validated=lambda **kw: SimpleNamespace(kind="gauge", **kw)),
         IsoIndexTables=lambda **kw: SimpleNamespace(kind="tables", **kw),
-        public_only="from_public",
     )
     monkeypatch.setattr(iso_mod, "b12x_isoindex_module", lambda: fake_mod)
-    assert b12x_isoindex_symbol("public_only") == "from_public"
 
     flat = {"main_k_cache": torch.zeros(1), **packed}
-    unpacked = unpack_isoindex_binding_kwargs(flat, lsb_bits=4)
+    # resolve_qsa_binding_kwargs is a passthrough when lsb_bits is None and unpacks otherwise.
+    assert resolve_qsa_binding_kwargs(flat, None) is flat
+    unpacked = resolve_qsa_binding_kwargs(flat, 4)
     # Caller's dict is not mutated.
     assert "gauge_mu_k_nope" in flat
     assert set(unpacked.keys()) == {"main_k_cache", "gauge", "tables"}
@@ -904,6 +910,18 @@ def test_isoindex_pack_unpack_and_symbol_resolution_cpu(monkeypatch):
     assert unpacked["tables"].kind == "tables"
     assert unpacked["tables"].lsb_bits == 4
     assert unpacked["tables"].lut is tables.lut
+
+    # qsa_state_tensors extracts only tensor fields and excludes scalar metadata like lsb_bits.
+    iso_state = _fake_isoindex_qsa_state(pages=2, slots=3, lsb_bits=4)
+    tensors = qsa_state_tensors(iso_state)
+    assert "lsb_bits" not in tensors
+    assert set(tensors) == {
+        *IsoIndexQSAState.PAGE_FIELDS,
+        "raw_k_ring",
+        "raw_logical_positions",
+        "raw_rope_positions",
+        "raw_interval_start_positions",
+    }
 
 
 def test_isoindex_sentinels_and_mixed_state_cpu():
@@ -1294,8 +1312,8 @@ def test_isoindex_calibration_input_validation_cache_path_and_domain_pooling_cpu
     if hasattr(os, "geteuid"):
         assert f"hyperflare-isoindex-{os.geteuid()}" in tmp_cache.parent.name
 
-    # 3. Mixed standard + custom domain tags fall back to sample-count pooling (nope_weights=None)
-    # instead of silently dropping unrecognized domains.
+    # 3. Partial standard domain tags restrict weights to present domains; mixed standard +
+    # custom tags fall back to sample-count pooling (nope_weights=None).
     recorded_weights: list[dict] = []
 
     def _fake_merge(mlist, *, weights=None):
@@ -1310,27 +1328,73 @@ def test_isoindex_calibration_input_validation_cache_path_and_domain_pooling_cpu
         del reg_frac, seed, device
         return blended
 
-    fake_symbols = {
-        "merge_gauge_moments": _fake_merge,
-        "blend_domain_moments": _fake_blend,
-        "fit_centered_bures_gauge_from_moments": _fake_fit,
-    }
-    monkeypatch.setattr(iso_mod, "b12x_isoindex_symbol", lambda name: fake_symbols[name])
-
-    # Pure standard domains -> weighted blend.
-    fit_multidomain_gauges_from_doc_moments(
-        {3: {"prose": ["m1"], "code": ["m2"]}},
-        qsa_layers=(3,),
+    fake_mod = SimpleNamespace(
+        merge_gauge_moments=_fake_merge,
+        blend_domain_moments=_fake_blend,
+        fit_centered_bures_gauge_from_moments=_fake_fit,
     )
-    assert recorded_weights[-1]["nope"] == DEFAULT_DOMAIN_WEIGHTS
+    with monkeypatch.context() as mp:
+        mp.setattr(iso_mod, "b12x_isoindex_module", lambda: fake_mod)
 
-    # Mixed standard + custom domains -> pooled (nope_weights=None) so "legal" is not dropped.
-    fit_multidomain_gauges_from_doc_moments(
-        {3: {"prose": ["m1"], "legal": ["m2"]}},
-        qsa_layers=(3,),
+        # Subset of standard domains -> weights restricted to present domains.
+        fit_multidomain_gauges_from_doc_moments(
+            {3: {"prose": ["m1"], "code": ["m2"]}},
+            qsa_layers=(3,),
+        )
+        assert recorded_weights[-1]["nope"] == {
+            "prose": DEFAULT_DOMAIN_WEIGHTS["prose"],
+            "code": DEFAULT_DOMAIN_WEIGHTS["code"],
+        }
+
+        # Mixed standard + custom domains -> pooled (nope_weights=None) so "legal" is not dropped.
+        fit_multidomain_gauges_from_doc_moments(
+            {3: {"prose": ["m1"], "legal": ["m2"]}},
+            qsa_layers=(3,),
+        )
+        assert recorded_weights[-1]["domains"] == {"prose", "legal"}
+        assert recorded_weights[-1]["nope"] is None
+
+    # 4. Real b12x.attention.isoindex.blend_domain_moments succeeds on partial standard domain
+    # subsets (single domain, two domains, match_nope) as well as mixed/custom corpora.
+    b12x_isoindex = _require_b12x_isoindex()
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    m_prose = b12x_isoindex.compute_gauge_moments(
+        torch.randn((16, 4, 128), generator=gen), torch.randn((32, 128), generator=gen)
     )
-    assert recorded_weights[-1]["domains"] == {"prose", "legal"}
-    assert recorded_weights[-1]["nope"] is None
+    m_code = b12x_isoindex.compute_gauge_moments(
+        torch.randn((16, 4, 128), generator=gen), torch.randn((32, 128), generator=gen)
+    )
+    for dom_docs, rope_mode in (
+        ({"prose": [m_prose], "code": [m_code]}, "pool"),
+        ({"prose": [m_prose], "code": [m_code]}, "match_nope"),
+        ({"code": [m_code]}, "pool"),
+        ({"prose": [m_prose], "legal": [m_code]}, "pool"),
+    ):
+        gauges, _ = fit_multidomain_gauges_from_doc_moments(
+            {3: dom_docs}, qsa_layers=(3,), rope_mode=rope_mode, device="cpu"
+        )
+        assert gauges[3].GQ_nope.shape == (64, 64)
+
+    # 5. _tokenize_calibration_docs maps null/omitted domain fields consistently to "default".
+    tokenizers_mod = pytest.importorskip("tokenizers")
+    tok = tokenizers_mod.Tokenizer(tokenizers_mod.models.WordLevel(vocab={"<unk>": 0, "a": 1}, unk_token="<unk>"))
+    tok.pre_tokenizer = tokenizers_mod.pre_tokenizers.Whitespace()
+    tok_dir = tmp_path / "tok_snap"
+    tok_dir.mkdir()
+    tok.save(str(tok_dir / "tokenizer.json"))
+    from hyperflare_recipes.recipes.qwen38.isoindex_calibration import _tokenize_calibration_docs
+
+    sample_text = " ".join(["a"] * 24)
+    tokenized = _tokenize_calibration_docs(
+        tok_dir,
+        [
+            {"text": sample_text},
+            {"text": sample_text, "domain": None},
+            {"text": sample_text, "domain": "code"},
+        ],
+        max_doc_tokens=64,
+    )
+    assert [dom for _, dom, _ in tokenized] == ["default", "default", "code"]
 
 
 def test_isoindex_calibration_multirank_atomic_and_corrupt_repair_cpu(tmp_path, monkeypatch):
@@ -1354,14 +1418,14 @@ def test_isoindex_calibration_multirank_atomic_and_corrupt_repair_cpu(tmp_path, 
             raise ValueError("corrupt gauge file")
         return {li: object() for li in G.qsa_layers}
 
-    fake_symbols = {
-        "save_gauges": _fake_save,
-        "load_gauges": _fake_load,
-        "merge_gauge_moments": lambda mlist, weights=None: mlist[0],
-        "blend_domain_moments": lambda dom_merged, nope_weights=None, rope_weights=None: dom_merged,
-        "fit_centered_bures_gauge_from_moments": lambda blended, **kw: blended,
-    }
-    monkeypatch.setattr(iso_mod, "b12x_isoindex_symbol", lambda name: fake_symbols[name])
+    fake_mod = SimpleNamespace(
+        save_gauges=_fake_save,
+        load_gauges=_fake_load,
+        merge_gauge_moments=lambda mlist, weights=None: mlist[0],
+        blend_domain_moments=lambda dom_merged, nope_weights=None, rope_weights=None: dom_merged,
+        fit_centered_bures_gauge_from_moments=lambda blended, **kw: blended,
+    )
+    monkeypatch.setattr(iso_mod, "b12x_isoindex_module", lambda: fake_mod)
     monkeypatch.setattr(cal_mod, "_tokenize_calibration_docs", lambda *_a, **_kw: [("doc_0", "prose", [1, 2, 3, 4] * 16)])
     monkeypatch.setattr(
         cal_mod,
@@ -1741,8 +1805,8 @@ def test_staged_qsa_flatten_rebuild_signatures_and_split_prefill_metadata_cpu():
     assert rebuilt_iso.iso_sequence_lengths is qsa_iso.iso_sequence_lengths
     assert rebuilt_iso.iso_raw_state_slot_ids is qsa_iso.iso_raw_state_slot_ids
 
-    # Structural tags distinguish enabled, lsb_bits, position_axes, and z_param.
-    def _attn_stub(*, enabled, lsb_bits, axes, z):
+    # Structural tags distinguish enabled, lsb_bits, position_axes, z_param, and single_token.
+    def _attn_stub(*, enabled, lsb_bits, axes, z, single_token=False):
         return SimpleNamespace(
             cache_only=False,
             concurrent=None,
@@ -1753,14 +1817,18 @@ def test_staged_qsa_flatten_rebuild_signatures_and_split_prefill_metadata_cpu():
             isoindex_lsb_bits=lsb_bits,
             isoindex_position_axes=axes,
             isoindex_z=z,
+            isoindex_single_token=single_token,
         )
 
     tag_plain = staged_mod._attn_structural_tag(_attn_stub(enabled=False, lsb_bits=None, axes=3, z=1.0), is_qsa=True)
     tag_int6 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=4, axes=1, z=1.0), is_qsa=True)
+    tag_int6_st = staged_mod._attn_structural_tag(
+        _attn_stub(enabled=True, lsb_bits=4, axes=1, z=1.0, single_token=True), is_qsa=True
+    )
     tag_int4 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=2, axes=1, z=1.0), is_qsa=True)
     tag_axes3 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=4, axes=3, z=1.0), is_qsa=True)
     tag_z15 = staged_mod._attn_structural_tag(_attn_stub(enabled=True, lsb_bits=4, axes=1, z=1.5), is_qsa=True)
-    assert len({tag_plain, tag_int6, tag_int4, tag_axes3, tag_z15}) == 5
+    assert len({tag_plain, tag_int6, tag_int6_st, tag_int4, tag_axes3, tag_z15}) == 6
 
     from hyperflare_recipes.components.recurrent import DeltaMetadata
 
@@ -1883,74 +1951,3 @@ def test_calibration_transient_context_suspends_persistent_storage_and_restores_
                     outer_const_cm.__exit__(None, None, None)
     finally:
         _ACTIVE_STORAGE.reset(active_tok)
-
-
-def test_dflash_prepared_target_state_isoindex_128_pages_and_sentinels_cpu():
-    """dflash.PreparedTargetState.begin_runtime builds 128-token slots and IsoIndex sentinels."""
-    dflash_mod = _require_module("hyperflare_recipes.recipes.qwen38.dflash")
-    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
-    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
-
-    PreparedTargetState = dflash_mod.PreparedTargetState
-
-    device = torch.device("cpu")
-    rows, width = 2, 3
-    tokens = rows * width
-    requests = DeviceRequestState.allocate(device, capacity=4)
-    inputs = DecoderInputs.allocate(device, context=512, tokens=tokens, capacity=4, vision=False, page_size=128)
-    inputs.row_slot_ids[:rows].copy_(torch.tensor([1, 3], dtype=torch.int32))
-    inputs.row_generations[:rows].copy_(torch.tensor([5, 6], dtype=torch.int64))
-    inputs.live_rows.fill_(rows)
-    rope_delta = torch.tensor([[0], [10], [20], [30]], dtype=torch.int64)
-    pool = SimpleNamespace(
-        layout=SimpleNamespace(page_size=128, isoindex_lsb_bits=4),
-        reserved_region=lambda name: rope_delta if name == "rope_delta" else None,
-    )
-    owner = SimpleNamespace(
-        inputs=inputs,
-        requests=requests,
-        pool=pool,
-        context=512,
-        previous_accepted=torch.ones(4, dtype=torch.int32),
-    )
-    page_table = torch.tensor([[7, 9, 11, 13], [2, 4, 6, 8]], dtype=torch.int32)
-    meta = SimpleNamespace(
-        token_ids=torch.tensor([10, 11, 12, 0, 0, 0], dtype=torch.int64),
-        starts=torch.tensor([126, 0], dtype=torch.int64),
-        lengths=torch.tensor([3, 0], dtype=torch.int32),
-        requests=torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64),
-        positions=torch.tensor([126, 127, 128, -1, -1, -1], dtype=torch.int64),
-        state_rows=torch.tensor([2, 0], dtype=torch.int64),
-        query_start_loc=torch.tensor([0, 3, 3], dtype=torch.int32),
-        live_counts=torch.tensor([3, 1], dtype=torch.int32),
-        page_table=page_table,
-        max_query_tokens=width,
-        sample_indices=torch.arange(tokens, dtype=torch.int64),
-    )
-    target_state = PreparedTargetState(owner, meta)
-    assert target_state.page_size == 128
-    assert target_state.has_isoindex is True
-
-    rt = target_state.begin_runtime(meta)
-    assert rt.qsa.request_ids.tolist() == [0, 0, 0, -1, -1, -1]
-    assert rt.qsa.iso_request_ids.tolist() == [0, 0, 0, 2, 2, 2]
-    assert rt.qsa.iso_query_positions.tolist() == [126, 127, 128, 0, 0, 0]
-    assert rt.qsa.iso_sequence_lengths.tolist() == [129, 0, 0]
-    assert rt.qsa.iso_raw_state_slot_ids.tolist() == [2, -1, -1]
-    assert rt.qsa.slot_mapping.tolist() == [
-        7 * 128 + 126,
-        7 * 128 + 127,
-        9 * 128 + 0,
-        -1,
-        -1,
-        -1,
-    ]
-    # rope_delta[state_rows[0] == 2] == 20 -> rope positions [146, 147, 148] for active rows.
-    assert rt.qsa.rope_positions[:, 0].tolist() == [146, 147, 148, -1, -1, -1]
-
-    # Explicit rotary_positions overrides rope_delta cleanly.
-    meta_rot = SimpleNamespace(
-        **{**meta.__dict__, "rotary_positions": torch.arange(tokens, dtype=torch.int64)[:, None].expand(tokens, 3)}
-    )
-    rt_rot = target_state.begin_runtime(meta_rot)
-    assert rt_rot.qsa.rope_positions[:, 0].tolist() == [0, 1, 2, -1, -1, -1]

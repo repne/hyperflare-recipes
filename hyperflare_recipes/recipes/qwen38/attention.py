@@ -37,8 +37,9 @@ from .isoindex import (
     b12x_isoindex_module,
     bind_qsa_plan,
     pack_isoindex_sidecar,
+    qsa_state_tensors,
     resize_qsa_pages,
-    unpack_isoindex_binding_kwargs,
+    resolve_qsa_binding_kwargs,
 )
 from .qsa_sharded import (
     COMPRESS_RATIO,
@@ -497,6 +498,7 @@ class PreparedAttention:
             raise ValueError(
                 "single_token_per_request requires tokens <= batch and cache_only=False"
             )
+        self.isoindex_single_token = bool(single_token_per_request) if self.isoindex_enabled else False
         common_caps = dict(
             device=source.device,
             max_batch=batch,
@@ -608,13 +610,8 @@ class PreparedAttention:
         )
         if not cache_only:
             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
-        state_fields = tuple(
-            field
-            for field in state.__dataclass_fields__
-            if isinstance(getattr(state, field), torch.Tensor)
-        )
         self.binding_kwargs = {
-            **{field: getattr(state, field) for field in state_fields},
+            **qsa_state_tensors(state),
             **{field: getattr(metadata, field) for field in
                ("main_block_table", "compressed_block_table", "raw_state_slot_ids")},
             "index_q_norm_weight": persistent_copy(module.indexer.q_layernorm.weight.detach().float()),
@@ -646,20 +643,18 @@ class PreparedAttention:
             k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
 
-        def _bind_kwargs():
-            if self.isoindex_enabled:
-                return unpack_isoindex_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits)
-            return self.binding_kwargs
-
         def prepare(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
-            binding = materialized.bind_for_preparation(scratch=storage, **_bind_kwargs())
+            binding = materialized.bind_for_preparation(
+                scratch=storage,
+                **resolve_qsa_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
+            )
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 
         benchmark_inputs = qsa_fixtures.input_factory(
             caps,
-            _bind_kwargs(),
+            resolve_qsa_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
             self.dynamic(),
             storage=getattr(session, "benchmark_storage", None),
             session=session,

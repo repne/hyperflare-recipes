@@ -44,7 +44,8 @@ from .isoindex import (
     ISOINDEX_SIDECAR_KEYS,
     b12x_isoindex_module,
     bind_qsa_plan,
-    unpack_isoindex_binding_kwargs,
+    qsa_state_tensors,
+    resolve_qsa_binding_kwargs,
 )
 
 ROW_BLOCK = 32
@@ -63,47 +64,38 @@ SM120_PREFILL_SCORE_WORKSPACE_BYTES = (32768 + GROUP_BUDGET) * 4096 * 4
 _SHARDED_CONTEXTS = weakref.WeakValueDictionary()
 _SHARDED_HANDLES = itertools.count()
 
-_CACHE_MUTABLE_FIELDS = (
-    "compressed_k_cache",
+_RAW_MUTABLE_FIELDS = (
     "raw_k_ring",
     "raw_logical_positions",
     "raw_rope_positions",
     "raw_interval_start_positions",
 )
+_CACHE_MUTABLE_FIELDS = ("compressed_k_cache", *_RAW_MUTABLE_FIELDS)
 _ISOINDEX_CACHE_MUTABLE_FIELDS = (
     "isoindex_msb",
     "isoindex_lsb",
     "isoindex_scale",
-    "raw_k_ring",
-    "raw_logical_positions",
-    "raw_rope_positions",
-    "raw_interval_start_positions",
+    *_RAW_MUTABLE_FIELDS,
 )
-_QSA_COMMON_CONSTANT_NAMES = (
-    "main_k_cache",
-    "main_v_cache",
-    "compressed_k_cache",
-    "raw_k_ring",
-    "raw_logical_positions",
-    "raw_rope_positions",
-    "raw_interval_start_positions",
+_SHARED_CONSTANT_NAMES = (
     "index_q_norm_weight",
     "index_k_norm_weight",
     "rope_cos",
     "rope_sin",
     "k_descale",
     "v_descale",
+)
+_QSA_COMMON_CONSTANT_NAMES = (
+    "main_k_cache",
+    "main_v_cache",
+    *_CACHE_MUTABLE_FIELDS,
+    *_SHARED_CONSTANT_NAMES,
 )
 _ISOINDEX_COMMON_CONSTANT_NAMES = (
     "main_k_cache",
     "main_v_cache",
     *_ISOINDEX_CACHE_MUTABLE_FIELDS,
-    "index_q_norm_weight",
-    "index_k_norm_weight",
-    "rope_cos",
-    "rope_sin",
-    "k_descale",
-    "v_descale",
+    *_SHARED_CONSTANT_NAMES,
     *ISOINDEX_SIDECAR_KEYS,
 )
 _FULL_DYNAMIC_FIELDS = (
@@ -707,13 +699,8 @@ class PreparedShardedQSA:
             ex_table = torch.full((self.batch, select_table_width), -1, dtype=torch.int32, device=self.device)
             ex_main_table = ex_table
 
-        state_fields = tuple(
-            field
-            for field in attention.state.__dataclass_fields__
-            if isinstance(getattr(attention.state, field), torch.Tensor)
-        )
         select_binding_kwargs = {
-            **{field: getattr(attention.state, field) for field in state_fields},
+            **qsa_state_tensors(attention.state),
             "main_block_table": ex_main_table,
             "compressed_block_table": ex_table,
             "raw_state_slot_ids": self.inactive_raw_slots,
@@ -768,14 +755,12 @@ class PreparedShardedQSA:
         }
         self.select_workspace = workspace
 
-        def _select_bind_kwargs():
-            if self.is_isoindex:
-                return unpack_isoindex_binding_kwargs(self.select_binding_kwargs, self.isoindex_lsb_bits)
-            return self.select_binding_kwargs
-
         def prepare_select(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
-            binding = materialized.bind_for_preparation(scratch=storage, **_select_bind_kwargs())
+            binding = materialized.bind_for_preparation(
+                scratch=storage,
+                **resolve_qsa_binding_kwargs(self.select_binding_kwargs, self.isoindex_lsb_bits),
+            )
             return PreparedCall(
                 run=lambda: materialized.run_for_preparation(binding, **self._select_dynamic_ex),
                 owners=prime_owners(workspace, storage, binding),

@@ -33,7 +33,7 @@ import warnings
 
 if TYPE_CHECKING:
     import torch
-    from b12x.attention.isoindex._gauges import IsoIndexGauge, IsoIndexMoments
+    from b12x.attention.isoindex import IsoIndexGauge, IsoIndexMoments
 
 BUNDLED_CALIBRATION_CORPUS = Path(__file__).with_name("assets") / "isoindex_calibration_mix.jsonl.gz"
 BUNDLED_CALIBRATION_LICENSES = Path(__file__).with_name("assets") / "ISOINDEX_CALIBRATION_LICENSES.md"
@@ -216,20 +216,15 @@ def _write_atomic(target: Path, writer) -> bytes:
         raise
 
 
-def _write_bytes_atomic(target: Path, data: bytes) -> None:
-    _write_atomic(target, lambda tmp: tmp.write_bytes(data))
-
-
 def _ensure_local_gauge_file(target: Path, payload: bytes) -> None:
     """Ensure ``target`` exists and matches ``payload`` byte-for-byte via atomic replacement."""
     if target.is_file():
         try:
-            existing = target.read_bytes()
+            if target.read_bytes() == payload:
+                return
         except OSError:
-            existing = None
-        if existing is not None and sha256(existing).digest() == sha256(payload).digest():
-            return
-    _write_bytes_atomic(target, payload)
+            pass
+    _write_atomic(target, lambda tmp: tmp.write_bytes(payload))
 
 
 def apply_index_query_norm_rope(
@@ -443,12 +438,9 @@ def fit_multidomain_gauges_from_doc_moments(
     device: torch.device | str = "cpu",
 ) -> tuple[dict[int, IsoIndexGauge], dict[int, IsoIndexMoments]]:
     """Merge per-document moments per domain, apply decoupled NoPE/RoPE blending, and fit gauges."""
-    from .isoindex import b12x_isoindex_symbol
+    from .isoindex import b12x_isoindex_module
 
-    blend_domain_moments = b12x_isoindex_symbol("blend_domain_moments")
-    fit_centered_bures_gauge_from_moments = b12x_isoindex_symbol("fit_centered_bures_gauge_from_moments")
-    merge_gauge_moments = b12x_isoindex_symbol("merge_gauge_moments")
-
+    iso_mod = b12x_isoindex_module()
     gauges: dict[int, IsoIndexGauge] = {}
     final_moments: dict[int, IsoIndexMoments] = {}
     for li in tuple(int(layer) for layer in qsa_layers):
@@ -456,7 +448,7 @@ def fit_multidomain_gauges_from_doc_moments(
         if not dom_map:
             raise ValueError(f"missing calibration moments for QSA layer {li}")
         dom_merged = {
-            dom: merge_gauge_moments(mlist, weights=None)
+            dom: iso_mod.merge_gauge_moments(mlist, weights=None)
             for dom, mlist in dom_map.items()
             if mlist
         }
@@ -465,7 +457,12 @@ def fit_multidomain_gauges_from_doc_moments(
         all_domains_weighted = bool(domain_weights) and all(
             float(domain_weights.get(dom, 0.0)) > 0.0 for dom in dom_merged
         )
-        nope_w = domain_weights if all_domains_weighted else None
+        # Restrict weights to present domains so partial-standard corpora do not fail validation.
+        nope_w = (
+            {dom: float(domain_weights[dom]) for dom in dom_merged}
+            if all_domains_weighted
+            else None
+        )
         if rope_mode == "pool":
             rope_w = None
         elif rope_mode == "prose":
@@ -475,13 +472,13 @@ def fit_multidomain_gauges_from_doc_moments(
         else:
             raise ValueError(f"unknown IsoIndex calibration rope_mode: {rope_mode!r}")
 
-        blended = blend_domain_moments(
+        blended = iso_mod.blend_domain_moments(
             dom_merged,
             nope_weights=nope_w,
             rope_weights=rope_w,
         )
         final_moments[li] = blended
-        gauges[li] = fit_centered_bures_gauge_from_moments(
+        gauges[li] = iso_mod.fit_centered_bures_gauge_from_moments(
             blended,
             reg_frac=reg_frac,
             seed=seed,
@@ -512,7 +509,8 @@ def _tokenize_calibration_docs(
 
     tokenized: list[tuple[str, str, list[int]]] = []
     for idx, rec in enumerate(docs):
-        dom = str(rec.get("domain", "default"))
+        raw_dom = rec.get("domain")
+        dom = "default" if raw_dom is None else str(raw_dom)
         doc_id = str(rec.get("doc_id", f"doc_{idx:02d}"))
         ids = list(encode_fn(str(rec["text"])))
         if max_doc_tokens > 0 and len(ids) > max_doc_tokens:
@@ -539,11 +537,10 @@ def _broadcast_bytes_from_rank0(payload: bytes | None, *, rank: int, group) -> b
 def _try_load_cached_gauge_bytes(path: Path, *, expected_layers: Iterable[int]) -> bytes | None:
     if not path.is_file():
         return None
-    from .isoindex import b12x_isoindex_symbol
+    from .isoindex import b12x_isoindex_module
 
-    load_gauges = b12x_isoindex_symbol("load_gauges")
     try:
-        load_gauges(path, expected_layers=expected_layers, device="cpu")
+        b12x_isoindex_module().load_gauges(path, expected_layers=expected_layers, device="cpu")
     except Exception:
         return None
     return path.read_bytes()
@@ -605,6 +602,65 @@ def _calibration_transient_context(core_storage, device):
                 torch.cuda.synchronize(device)
 
 
+def _prewarm_calibration_persistent_weights(
+    weights,
+    *,
+    cal_chunk: int,
+    shard_hyperconnections: bool,
+    force_dense_a16: bool,
+    world_size: int,
+    device,
+) -> None:
+    """Materialize shared weight-tree persistent views before entering the transient calibration pool.
+
+    ``PreparedHyperconnection`` and ``PreparedPLE`` lazily attach ``persistent_copy``
+    views onto ``weights.tree`` modules for reuse across all prepared decoders.
+    Materializing them while ``CoreStorage`` is active keeps them in the persistent
+    arena instead of pinning allocations inside ``CoreStorage.transient()``.
+    """
+    from .hyperconnection import (
+        embed_down_weff,
+        normalization_gain,
+        packed_down_projection,
+        supports_sm121_hc_mxfp8_layer01,
+    )
+    from .ple import _ple_norm_gains, _supports_fused_ple_triton
+
+    tree = getattr(weights, "tree", None)
+    if tree is None:
+        return
+    language = tree.model.language_model
+    g = weights.geometry
+    for layer in language.layers:
+        for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+            mixer = getattr(layer, attr, None)
+            if mixer is not None:
+                normalization_gain(mixer)
+                packed_down_projection(mixer)
+    final_mixer = getattr(language, "hyper_connection_mixer", None)
+    if final_mixer is not None and hasattr(final_mixer, "hc_norm"):
+        normalization_gain(final_mixer)
+    if len(language.layers) > 1:
+        ple_mod = getattr(language.layers[1], "ple", None)
+        if ple_mod is not None and _supports_fused_ple_triton(
+            "prefill",
+            device,
+            1,
+            allow_fused_triton=True,
+            hidden_size=g.hidden_size,
+        ):
+            _ple_norm_gains(ple_mod)
+    if len(language.layers) > 0 and world_size == 1 and not force_dense_a16:
+        layer0_mixer = getattr(language.layers[0], "attn_hyper_connection", None)
+        lowrank = g.hc_lowrank // world_size if shard_hyperconnections else g.hc_lowrank
+        if (
+            layer0_mixer is not None
+            and getattr(layer0_mixer, "block_inject_weight", None) is not None
+            and supports_sm121_hc_mxfp8_layer01(cal_chunk, g.hidden_size, lowrank, device)
+        ):
+            embed_down_weff(layer0_mixer)
+
+
 def _run_export_time_calibration(
     *,
     manifest,
@@ -636,12 +692,12 @@ def _run_export_time_calibration(
     from .bootstrap import _decoder_collectives
     from .decoder import DecoderScratch, PreparedDecoder
     from .decoder_state import DecoderInputs, PreparedDecoderState
-    from .isoindex import b12x_isoindex_symbol
+    from .isoindex import b12x_isoindex_module
     from .sampling import DeviceRequestState
     from .state import HybridStatePool
     from .tuning import base_session_namespace, preparation_session
 
-    compute_gauge_moments = b12x_isoindex_symbol("compute_gauge_moments")
+    compute_gauge_moments = b12x_isoindex_module().compute_gauge_moments
 
     g = manifest.geometry
     cal_context = (int(cal_max_doc_tokens) // CALIBRATION_PAGE_SIZE) * CALIBRATION_PAGE_SIZE
@@ -655,6 +711,15 @@ def _run_export_time_calibration(
     rms_norm_eps = float(weights.tree.config.text_config.rms_norm_eps)
     comp_page_groups = CALIBRATION_PAGE_SIZE // GROUP_SIZE  # 16 groups/page
 
+    _prewarm_calibration_persistent_weights(
+        weights,
+        cal_chunk=cal_chunk,
+        shard_hyperconnections=bool(config.shard_hyperconnections),
+        force_dense_a16=bool(config.force_dense_a16),
+        world_size=shard.world_size,
+        device=device,
+    )
+
     per_layer_dom_docs: dict[int, dict[str, list[IsoIndexMoments]]] = {
         li: defaultdict(list) for li in g.qsa_layers
     }
@@ -664,17 +729,6 @@ def _run_export_time_calibration(
     def _run_pass(stage) -> None:
         cal_session = None
         cal_decoder = None
-        cal_workspaces = None
-        cal_pool = None
-        cal_requests = None
-        cal_inputs = None
-        cal_scratch = None
-        cal_cache = None
-        cal_state = None
-        cal_completion = None
-        cal_frame = None
-        cal_sequence = None
-        cal_timings = None
         try:
             steering = getattr(weights, "steering", None)
             steering_hex = None if steering is None else steering.sha256.hex()
@@ -771,7 +825,7 @@ def _run_export_time_calibration(
                     tokens=cal_chunk,
                     rows=1,
                     mode="prefill",
-                    maintain_draft_state=True,
+                    maintain_draft_state=False,
                 )
                 decoder_collectives = _decoder_collectives(
                     collectives,
@@ -968,7 +1022,7 @@ def ensure_calibrated_gauges(
     seed: int = DEFAULT_RADEMACHER_SEED,
 ) -> tuple[Path, bool]:
     """Return a validated calibrated ``.safetensors`` gauge path, generating it during export on cache miss."""
-    from .isoindex import b12x_isoindex_symbol
+    from .isoindex import b12x_isoindex_module
 
     g = manifest.geometry
     resolved_corpus = calibration_corpus_path() if corpus_path is None else Path(corpus_path).expanduser()
@@ -1037,7 +1091,7 @@ def ensure_calibrated_gauges(
 
     saved_bytes: bytes | None = None
     if shard.rank == 0:
-        save_gauges = b12x_isoindex_symbol("save_gauges")
+        save_gauges = b12x_isoindex_module().save_gauges
         gauges, _ = fit_multidomain_gauges_from_doc_moments(
             per_layer_dom_docs,
             qsa_layers=g.qsa_layers,

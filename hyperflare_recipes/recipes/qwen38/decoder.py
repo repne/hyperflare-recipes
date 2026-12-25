@@ -1079,7 +1079,8 @@ class PreparedDecoder:
                 or 1
             )
             single_token_per_request = (
-                state.tokens == state.rows
+                getattr(state, "mode", None) == "decode"
+                and state.tokens == state.rows
                 and state_max_tokens_per_row == 1
                 and not is_cache_only
             )

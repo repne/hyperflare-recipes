@@ -947,6 +947,7 @@ def test_isoindex_sharded_qsa_row_mode_cuda(tmp_path, monkeypatch):
         assert attn.sharded.mode == "row"
         assert attn.sharded.local_rows == 32
 
+        attn.functional(session=session)
         session.register_scratch(arena)
         session.tune(show_progress=False)
 
@@ -977,21 +978,290 @@ def test_isoindex_sharded_qsa_row_mode_cuda(tmp_path, monkeypatch):
         metadata.iso_sequence_lengths.copy_(torch.tensor([live_tokens, 0], dtype=torch.int32, device=device))
         metadata.iso_raw_state_slot_ids.copy_(torch.tensor([1, -1], dtype=torch.int64, device=device))
 
-        # Rebind pages before running sharded row selection + attention.
+        # Rebind resized page pools post-functional, then run eager and CUDA-graph replayed row sharding.
         resized = state.resize_pages_for_preparation(pages * 2)
         attn.rebind_pages_for_preparation(resized)
-        assert attn.sharded.select_binding is not None
+        assert attn.constants["isoindex_msb"] is resized.isoindex_msb
 
-        # Populate scratch Q/K/V and index Q/K via projections, then execute full sharded row pipeline.
-        attn.scratch.query.normal_(0, 0.1)
-        attn.index_query.normal_(0, 0.1)
-        attn.index_key.normal_(0, 0.1)
-        attn.sharded.select_workspace_bytes = attn.sharded.select_workspace.numel()
-        attn.sharded(source, attn.binding_kwargs, attn.dynamic(), attn.workspace.numel())
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(attn.scratch.attended[:live_tokens]).all()
+        out_buf = torch.empty((tokens, 256), dtype=torch.bfloat16, device=device)
+
+        def run_sharded():
+            out_buf.copy_(attn(source, metadata))
+
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            run_sharded()
+        stream.synchronize()
+        assert torch.isfinite(out_buf[:live_tokens]).all()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run_sharded()
+        try:
+            torch.cuda.synchronize(device)
+            alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+            assert torch.isfinite(out_buf[:live_tokens]).all()
+        finally:
+            graph.reset()
     finally:
         session.close()
+
+
+@CUDA
+@torch.no_grad()
+def test_isoindex_concurrent_attention_overlap_cuda_graph(tmp_path):
+    """ConcurrentAttention (ScratchArena overlap=True + MXFP8 projections) executes IsoIndex under CUDA graphs."""
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    b12x_isoindex = pytest.importorskip("b12x.attention.isoindex")
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if not b12x_isoindex.is_supported(device):
+        pytest.skip("IsoIndex requires SM120/SM121")
+
+    from b12x.gemm.blockscaled import pack_weight
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention
+    from hyperflare_recipes.recipes.qwen38.isoindex import IsoIndexSidecar
+    from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
+
+    gauges_path = tmp_path / "iso_concurrent.safetensors"
+    b12x_isoindex.save_gauges({3: b12x_isoindex.build_identity_gauge("cpu")}, gauges_path)
+    sidecar = IsoIndexSidecar.load(
+        lsb_bits=4, z_param=1.0, device=device, qsa_layers=(3,), gauges_path=gauges_path
+    )
+
+    tokens, batch, context, pages = 4, 4, 1024, 8
+    module, bf16_weights, source, scratch, state, metadata, rotary = _make_synthetic_qsa_attention_inputs(
+        device,
+        tokens=tokens,
+        batch=batch,
+        context=context,
+        pages=pages,
+        slots=batch + 2,
+        lsb_bits=4,
+        position_axes=1,
+        q_heads=16,
+        kv_heads=2,
+        hidden_size=256,
+    )
+
+    def _pack_mxfp8(tensor: torch.Tensor):
+        m, k = tensor.shape
+        vals = (tensor.float().clamp(-2.0, 2.0)).to(torch.float8_e4m3fn).contiguous()
+        scales = torch.full((m, k // 32), 127, dtype=torch.uint8, device=device)
+        return pack_weight(vals, scales, recipe="mxfp8")
+
+    mx_weights = {
+        "qkv_proj": _pack_mxfp8(bf16_weights["qkv_proj"]),
+        "indexer.index_qk_proj": _pack_mxfp8(bf16_weights["indexer.index_qk_proj"]),
+        "o_proj": bf16_weights["o_proj"],
+    }
+
+    arena = ScratchArena(device, overlap=True)
+    session = preparation_session(
+        device=device,
+        checkpoint="test-qwen4-isoindex-concurrent",
+        compile_workers=1,
+        autotune_effort="off",
+    )
+    session.__enter__()
+    try:
+        attn = PreparedAttention(
+            module,
+            mx_weights,
+            source,
+            scratch,
+            state,
+            metadata,
+            rotary,
+            session=session,
+            name="test_iso_concurrent",
+            workspace=arena,
+            projection_workspace=arena,
+            max_cache_pages=pages * 2,
+            isoindex_gauge=sidecar.layers[3],
+            isoindex_tables=sidecar.tables,
+            isoindex_z=1.0,
+            single_token_per_request=True,
+        )
+        assert attn.concurrent is not None
+        assert attn.concurrent.is_isoindex is True
+        assert attn.isoindex_single_token is True
+
+        attn.functional(session=session)
+        session.register_scratch(arena)
+        session.tune(show_progress=False)
+
+        resized = state.resize_pages_for_preparation(pages * 2)
+        attn.rebind_pages_for_preparation(resized)
+
+        # Two active decode rows + two inactive sentinel rows.
+        metadata.main_block_table.fill_(-1)
+        metadata.compressed_block_table.fill_(-1)
+        for r in range(2):
+            metadata.main_block_table[r, :2].copy_(torch.tensor([2 * r, 2 * r + 1], dtype=torch.int32, device=device))
+            metadata.compressed_block_table[r, :2].copy_(torch.tensor([2 * r, 2 * r + 1], dtype=torch.int32, device=device))
+        metadata.raw_state_slot_ids.fill_(-1)
+        metadata.raw_state_slot_ids[:2].copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        metadata.request_ids.copy_(torch.tensor([0, 1, -1, -1], dtype=torch.int64, device=device))
+        metadata.query_positions.copy_(torch.tensor([4, 8, -1, -1], dtype=torch.int64, device=device))
+        metadata.rope_positions.fill_(-1)
+        metadata.rope_positions[0].fill_(4)
+        metadata.rope_positions[1].fill_(8)
+        metadata.slot_mapping.copy_(torch.tensor([4, 2 * 128 + 8, -1, -1], dtype=torch.int64, device=device))
+        metadata.sequence_lengths.copy_(torch.tensor([5, 9, 0, 0], dtype=torch.int32, device=device))
+        metadata.query_start_loc.copy_(torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=device))
+        metadata.num_accepted_tokens.copy_(torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device))
+        metadata.is_prefilling.zero_()
+        metadata.iso_request_ids.copy_(torch.tensor([0, 1, batch, batch], dtype=torch.int64, device=device))
+        metadata.iso_query_positions.copy_(torch.tensor([4, 8, 0, 0], dtype=torch.int64, device=device))
+        metadata.iso_sequence_lengths.copy_(torch.tensor([5, 9, 0, 0, 0], dtype=torch.int32, device=device))
+        metadata.iso_raw_state_slot_ids.copy_(torch.tensor([1, 2, -1, -1, -1], dtype=torch.int64, device=device))
+
+        out_buf = torch.empty((tokens, 256), dtype=torch.bfloat16, device=device)
+
+        def run_concurrent():
+            out_buf.copy_(attn(source, metadata))
+
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            run_concurrent()
+        stream.synchronize()
+        assert torch.isfinite(out_buf[:2]).all()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run_concurrent()
+        try:
+            torch.cuda.synchronize(device)
+            alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+            assert torch.isfinite(out_buf[:2]).all()
+            assert (out_buf[2:] == 0).all()
+        finally:
+            graph.reset()
+    finally:
+        session.close()
+
+
+@CUDA
+@torch.no_grad()
+def test_dflash_prepared_target_state_isoindex_128_pages_and_sentinels_cuda_graph():
+    """dflash.PreparedTargetState builds 128-token slots and IsoIndex sentinels on CUDA and under graph replay."""
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        from hyperflare_recipes.recipes.qwen38.dflash import PreparedTargetState
+    except ImportError as exc:
+        pytest.skip(f"requires dflash ({exc})")
+
+    from types import SimpleNamespace
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    rows, width = 2, 3
+    tokens = rows * width
+    requests = DeviceRequestState.allocate(device, capacity=4)
+    inputs = DecoderInputs.allocate(device, context=512, tokens=tokens, capacity=4, vision=False, page_size=128)
+    inputs.row_slot_ids[:rows].copy_(torch.tensor([1, 3], dtype=torch.int32, device=device))
+    inputs.row_generations[:rows].copy_(torch.tensor([5, 6], dtype=torch.int64, device=device))
+    inputs.live_rows.fill_(rows)
+    rope_delta = torch.tensor([[0], [10], [20], [30]], dtype=torch.int64, device=device)
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(page_size=128, isoindex_lsb_bits=4),
+        reserved_region=lambda name: rope_delta if name == "rope_delta" else None,
+    )
+    owner = SimpleNamespace(
+        inputs=inputs,
+        requests=requests,
+        pool=pool,
+        context=512,
+        previous_accepted=torch.ones(4, dtype=torch.int32, device=device),
+    )
+    page_table = torch.tensor([[7, 9, 11, 13], [2, 4, 6, 8]], dtype=torch.int32, device=device)
+    meta = SimpleNamespace(
+        token_ids=torch.tensor([10, 11, 12, 0, 0, 0], dtype=torch.int64, device=device),
+        starts=torch.tensor([126, 0], dtype=torch.int64, device=device),
+        lengths=torch.tensor([3, 0], dtype=torch.int32, device=device),
+        requests=torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64, device=device),
+        positions=torch.tensor([126, 127, 128, -1, -1, -1], dtype=torch.int64, device=device),
+        state_rows=torch.tensor([2, 0], dtype=torch.int64, device=device),
+        query_start_loc=torch.tensor([0, 3, 3], dtype=torch.int32, device=device),
+        live_counts=torch.tensor([3, 1], dtype=torch.int32, device=device),
+        page_table=page_table,
+        max_query_tokens=width,
+        sample_indices=torch.arange(tokens, dtype=torch.int64, device=device),
+    )
+    target_state = PreparedTargetState(owner, meta)
+    assert target_state.page_size == 128
+    assert target_state.has_isoindex is True
+    target_state.functional()
+
+    out_req = torch.empty((tokens,), dtype=torch.int64, device=device)
+    out_iso_req = torch.empty((tokens,), dtype=torch.int64, device=device)
+    out_iso_pos = torch.empty((tokens,), dtype=torch.int64, device=device)
+    out_iso_seq = torch.empty((rows + 1,), dtype=torch.int32, device=device)
+    out_iso_raw = torch.empty((rows + 1,), dtype=torch.int64, device=device)
+    out_slots = torch.empty((tokens,), dtype=torch.int64, device=device)
+    out_rope = torch.empty((tokens, 3), dtype=torch.int64, device=device)
+
+    def run_target():
+        rt = target_state.begin_runtime(meta)
+        out_req.copy_(rt.qsa.request_ids)
+        out_iso_req.copy_(rt.qsa.iso_request_ids)
+        out_iso_pos.copy_(rt.qsa.iso_query_positions)
+        out_iso_seq.copy_(rt.qsa.iso_sequence_lengths)
+        out_iso_raw.copy_(rt.qsa.iso_raw_state_slot_ids)
+        out_slots.copy_(rt.qsa.slot_mapping)
+        out_rope.copy_(rt.qsa.rope_positions)
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        run_target()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run_target()
+    try:
+        torch.cuda.synchronize(device)
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+    finally:
+        graph.reset()
+
+    assert out_req.tolist() == [0, 0, 0, -1, -1, -1]
+    assert out_iso_req.tolist() == [0, 0, 0, 2, 2, 2]
+    assert out_iso_pos.tolist() == [126, 127, 128, 0, 0, 0]
+    assert out_iso_seq.tolist() == [129, 0, 0]
+    assert out_iso_raw.tolist() == [2, -1, -1]
+    assert out_slots.tolist() == [
+        7 * 128 + 126,
+        7 * 128 + 127,
+        9 * 128 + 0,
+        -1,
+        -1,
+        -1,
+    ]
+    assert out_rope[:, 0].tolist() == [146, 147, 148, -1, -1, -1]
+
+    # Explicit rotary_positions overrides rope_delta cleanly.
+    meta_rot = SimpleNamespace(
+        **{
+            **meta.__dict__,
+            "rotary_positions": torch.arange(tokens, dtype=torch.int64, device=device)[:, None].expand(tokens, 3),
+        }
+    )
+    rt_rot = target_state.begin_runtime(meta_rot)
+    assert rt_rot.qsa.rope_positions[:, 0].tolist() == [0, 1, 2, -1, -1, -1]
 
 
 @CUDA
@@ -1179,27 +1449,105 @@ def test_isoindex_calibration_transient_context_real_core_storage_cuda(tmp_path)
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
 
+    from types import SimpleNamespace
     from b12x._lib import device_constants as dc
     from ignition.preparation.core_storage import CoreStorage
     from ignition.preparation.persistent import persistent_copy, persistent_empty
     from ignition.preparation.tensor_metadata import record_numeric_tensor
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import (
+        normalization_gain,
+        packed_down_projection,
+    )
     from hyperflare_recipes.recipes.qwen38.isoindex import IsoIndexSidecar
-    from hyperflare_recipes.recipes.qwen38.isoindex_calibration import _calibration_transient_context
+    from hyperflare_recipes.recipes.qwen38.isoindex_calibration import (
+        _calibration_transient_context,
+        _prewarm_calibration_persistent_weights,
+    )
+    from hyperflare_recipes.recipes.qwen38.ple import _ple_norm_gains
 
     gauges_path = tmp_path / "core_storage_iso.safetensors"
     b12x_isoindex.save_gauges({3: b12x_isoindex.build_identity_gauge("cpu")}, gauges_path)
+
+    class _FakeMixer(torch.nn.Module):
+        def __init__(self, dev):
+            super().__init__()
+            self.hidden_size = G.hidden_size
+            self.hc_norm = torch.nn.Module()
+            self.hc_norm.weight = torch.nn.Parameter(
+                torch.zeros(4 * G.hidden_size, dtype=torch.bfloat16, device=dev), requires_grad=False
+            )
+            self.input_mix_weight_down = torch.nn.Module()
+            self.input_mix_weight_down.weight = torch.nn.Parameter(
+                torch.zeros((G.hc_lowrank, 4 * G.hidden_size), dtype=torch.bfloat16, device=dev),
+                requires_grad=False,
+            )
+            self.block_inject_weight = torch.nn.Module()
+            self.block_inject_weight.weight = torch.nn.Parameter(
+                torch.zeros((4, 4 * G.hidden_size), dtype=torch.bfloat16, device=dev),
+                requires_grad=False,
+            )
+
+    class _FakePLE(torch.nn.Module):
+        def __init__(self, dev):
+            super().__init__()
+            for name in ("norm_key", "norm_query", "norm_conv"):
+                sub = torch.nn.Module()
+                sub.weight = torch.nn.Parameter(
+                    torch.zeros(4 * G.hidden_size, dtype=torch.bfloat16, device=dev),
+                    requires_grad=False,
+                )
+                setattr(self, name, sub)
 
     storage = CoreStorage(device=0)
     try:
         with storage:
             baseline_tensor = persistent_empty((64,), torch.float32, device)
             baseline_tensor.fill_(1.0)
+            used_baseline = storage._persistent_arena.used
+
+            mixer0 = _FakeMixer(device)
+            mixer1 = _FakeMixer(device)
+            ple_mod = _FakePLE(device)
+            fake_weights = SimpleNamespace(
+                geometry=G,
+                tree=SimpleNamespace(
+                    model=SimpleNamespace(
+                        language_model=SimpleNamespace(
+                            layers=[
+                                SimpleNamespace(attn_hyper_connection=mixer0, mlp_hyper_connection=None),
+                                SimpleNamespace(
+                                    attn_hyper_connection=mixer1, mlp_hyper_connection=None, ple=ple_mod
+                                ),
+                            ],
+                            hyper_connection_mixer=None,
+                        )
+                    )
+                ),
+            )
+            # Pre-materializing lazy weight-tree caches before calibration places them in
+            # CoreStorage._persistent_arena instead of pinning them in CoreStorage.transient().
+            _prewarm_calibration_persistent_weights(
+                fake_weights,
+                cal_chunk=4096,
+                shard_hyperconnections=False,
+                force_dense_a16=False,
+                world_size=1,
+                device=device,
+            )
             used_before = storage._persistent_arena.used
+            assert used_before > used_baseline
             numeric_before = len(storage.numeric_storage.entries)
             const_before = len(storage._device_constant_scope)
+            assert hasattr(mixer0, "_flare_norm_gain")
+            assert hasattr(mixer0, "packed_down_injection")
+            assert hasattr(ple_mod, "_flare_ple_norm_gains")
 
-            # Simulate throwaway calibration decoder allocations inside _calibration_transient_context.
+            # Simulate throwaway calibration decoder allocations and weight-tree cache hits inside
+            # _calibration_transient_context.
             with _calibration_transient_context(storage, device):
+                assert normalization_gain(mixer0) is mixer0._flare_norm_gain
+                assert packed_down_projection(mixer0) is mixer0.packed_down_injection
+                assert _ple_norm_gains(ple_mod) is ple_mod._flare_ple_norm_gains
                 cal_weight = persistent_copy(torch.ones((1024,), dtype=torch.bfloat16, device=device))
                 record_numeric_tensor(cal_weight)
                 cal_const = dc.get_device_constant(
@@ -1227,6 +1575,6 @@ def test_isoindex_calibration_transient_context_real_core_storage_cuda(tmp_path)
             )
             assert storage._persistent_arena.used > used_before
             assert len(storage.numeric_storage.entries) > numeric_before
-            del sidecar, baseline_tensor
+            del sidecar, baseline_tensor, fake_weights, mixer0, mixer1, ple_mod
     finally:
         storage.close()

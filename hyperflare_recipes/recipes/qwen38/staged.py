@@ -270,6 +270,7 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
             getattr(attention, "isoindex_lsb_bits", None),
             getattr(attention, "isoindex_position_axes", 3),
             getattr(attention, "isoindex_z", 1.0),
+            getattr(attention, "isoindex_single_token", False),
         )
     return (
         "gdn",
