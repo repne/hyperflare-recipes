@@ -740,6 +740,7 @@ class PreparedAttention:
                 self, mode=qsa_shard_mode, rank=shard.rank, world_size=shard.world_size,
                 gather_runtime=qsa_gather_runtime, coordinator=coordinator,
                 session=session, name=name, workspace=workspace,
+                single_token_per_request=bool(single_token_per_request),
             )
             if use_sharded else None
         )

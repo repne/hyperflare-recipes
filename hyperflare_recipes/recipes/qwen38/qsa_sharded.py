@@ -350,6 +350,41 @@ def _expand_groups_kernel(
 
 
 @triton.jit
+def _gather_row_split_inputs_kernel(
+    IndexQ, Req, Pos, Rope, IsoReq, IsoPos, Rank,
+    OutIndexQ, OutReq, OutPos, OutRope, OutIsoReq, OutIsoPos,
+    iq_stride0, rope_stride0, rope_stride1,
+    ROW_BLOCK: tl.constexpr, WORLD: tl.constexpr,
+    AXES: tl.constexpr, HAS_ISO_SENTINELS: tl.constexpr,
+):
+    # Fuses all per-row interleaved block gathers (index_query + metadata) into one launch
+    # using device rank_tensor so AOT compiled forwards stay rank-invariant.
+    pid = tl.program_id(0).to(tl.int64)
+    rank = tl.load(Rank).to(tl.int64)
+    block = pid // ROW_BLOCK
+    in_block = pid % ROW_BLOCK
+    src_row = (block * WORLD + rank) * ROW_BLOCK + in_block
+
+    q_offs = tl.arange(0, 512)
+    q_vals = tl.load(IndexQ + src_row * iq_stride0 + q_offs)
+    tl.store(OutIndexQ + pid * 512 + q_offs, q_vals)
+
+    tl.store(OutReq + pid, tl.load(Req + src_row))
+    tl.store(OutPos + pid, tl.load(Pos + src_row))
+    if AXES == 1:
+        tl.store(OutRope + pid, tl.load(Rope + src_row * rope_stride0))
+    else:
+        for ax in tl.static_range(AXES):
+            tl.store(
+                OutRope + pid * AXES + ax,
+                tl.load(Rope + src_row * rope_stride0 + ax * rope_stride1),
+            )
+    if HAS_ISO_SENTINELS:
+        tl.store(OutIsoReq + pid, tl.load(IsoReq + src_row))
+        tl.store(OutIsoPos + pid, tl.load(IsoPos + src_row))
+
+
+@triton.jit
 def _expand_row_split_groups_kernel(
     GatheredIds, RequestIds, QueryPositions, SeqLengths, SelectedPositions,
     gathered_stride, selected_stride,
@@ -357,10 +392,9 @@ def _expand_row_split_groups_kernel(
     GROUP_BUDGET: tl.constexpr, COMPRESS_RATIO: tl.constexpr,
     SELECTION_WIDTH: tl.constexpr, BLOCK_W: tl.constexpr,
 ):
-    # Fuses 32-row interleaved block unshuffle with exact group-to-position expansion.
+    # Fuses 32-row interleaved block unshuffle with single-load [512, 4] group-to-position expansion.
     row = tl.program_id(0)
-    columns = tl.arange(0, BLOCK_W)
-    col_mask = columns < SELECTION_WIDTH
+    idx = tl.arange(0, GROUP_BUDGET)
     req = tl.load(RequestIds + row).to(tl.int64)
     real = req >= 0
     position = tl.load(QueryPositions + row).to(tl.int64)
@@ -372,23 +406,31 @@ def _expand_row_split_groups_kernel(
     in_block = row % ROW_BLOCK
     owner = block % WORLD
     local_row = (block // WORLD) * ROW_BLOCK + in_block
-    group_cols = columns // COMPRESS_RATIO
     group_ids = tl.load(
-        GatheredIds + local_row.to(tl.int64) * gathered_stride + owner.to(tl.int64) * GROUP_BUDGET + group_cols,
-        mask=col_mask & (columns < expanded_count),
+        GatheredIds + local_row.to(tl.int64) * gathered_stride + owner.to(tl.int64) * GROUP_BUDGET + idx,
+        mask=idx < selected_groups,
         other=-1,
     )
-    expanded = group_ids * COMPRESS_RATIO + columns % COMPRESS_RATIO
+    lanes = tl.arange(0, COMPRESS_RATIO)[None, :]
+    cols = idx[:, None] * COMPRESS_RATIO + lanes
+    expanded = group_ids[:, None] * COMPRESS_RATIO + lanes
     tail_start = ((position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
     tail_length = tl.where(real, tl.maximum(position + 1 - tail_start, 0), 0)
-    tail_col = columns - expanded_count
+    tail_col = cols - expanded_count
     in_tail = (tail_col >= 0) & (tail_col < tail_length)
     result = tl.where(
-        columns < expanded_count,
+        cols < expanded_count,
         expanded,
         tl.where(in_tail, (tail_start + tail_col).to(tl.int32), -1),
     )
-    tl.store(SelectedPositions + row.to(tl.int64) * selected_stride + columns, result, mask=col_mask)
+    out_row = SelectedPositions + row.to(tl.int64) * selected_stride
+    tl.store(out_row + cols, result.to(tl.int32))
+
+    tail_cols = GROUP_BUDGET * COMPRESS_RATIO + tl.arange(0, COMPRESS_RATIO)
+    t_col = tail_cols - expanded_count
+    t_in = (t_col >= 0) & (t_col < tail_length)
+    t_vals = tl.where(t_in, (tail_start + t_col).to(tl.int32), -1)
+    tl.store(out_row + tail_cols, t_vals.to(tl.int32), mask=tail_cols < SELECTION_WIDTH)
 
 
 @torch.library.custom_op("flare::qsa_cache_only", mutates_args=("writes", "workspace"))
@@ -413,6 +455,26 @@ def _qsa_select_sharded_op(
 
 @_qsa_select_sharded_op.register_fake
 def _fake_qsa_select_sharded(reads, send, workspace, handle):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::qsa_commit_and_select_sharded",
+    mutates_args=("writes", "send", "workspace"),
+)
+def _qsa_commit_and_select_sharded_op(
+    source: torch.Tensor,
+    reads: list[torch.Tensor],
+    writes: list[torch.Tensor],
+    send: torch.Tensor,
+    workspace: torch.Tensor,
+    handle: int,
+) -> None:
+    _SHARDED_CONTEXTS[handle].run_commit_and_select(reads, writes, send, workspace)
+
+
+@_qsa_commit_and_select_sharded_op.register_fake
+def _fake_qsa_commit_and_select_sharded(source, reads, writes, send, workspace, handle):
     pass
 
 
@@ -620,6 +682,7 @@ class PreparedShardedQSA:
         session,
         name: str,
         workspace: ScratchArena | torch.Tensor | None,
+        single_token_per_request: bool = False,
     ) -> None:
         if mode not in ("row", "group"):
             raise ValueError(f"unsupported QSA shard mode: {mode!r}")
@@ -646,6 +709,13 @@ class PreparedShardedQSA:
         )
         self.dynamic_fields = tuple(attention.dynamic()) if self.is_isoindex else _FULL_DYNAMIC_FIELDS
         self.has_iso_sentinels = self.is_isoindex and ("iso_request_ids" in self.dynamic_fields)
+        self.single_token_per_request = bool(single_token_per_request)
+        self.group_fused_commit = (
+            mode == "group"
+            and self.is_isoindex
+            and self.isoindex_position_axes == 1
+            and self.has_iso_sentinels
+        )
         self.selection_only = attention.sparse is not None
         # RoCE collectives must all be captured on one stream, so group-split QSA
         # runs serially on the main stream when gathering over RoCE.
@@ -720,7 +790,7 @@ class PreparedShardedQSA:
                 **common_select_caps,
                 lsb_bits=self.isoindex_lsb_bits,
                 z_param=attention.isoindex_z,
-                single_token_per_request=False,
+                single_token_per_request=self.single_token_per_request,
                 score_workspace_bytes=iso_score_ws,
             )
         else:
@@ -752,7 +822,11 @@ class PreparedShardedQSA:
             **qsa_state_tensors(attention.state),
             "main_block_table": ex_main_table,
             "compressed_block_table": ex_table,
-            "raw_state_slot_ids": self.inactive_raw_slots,
+            "raw_state_slot_ids": (
+                attention.binding_kwargs["raw_state_slot_ids"]
+                if self.group_fused_commit
+                else self.inactive_raw_slots
+            ),
             "index_q_norm_weight": attention.binding_kwargs["index_q_norm_weight"],
             "index_k_norm_weight": attention.binding_kwargs["index_k_norm_weight"],
             "rope_cos": attention.binding_kwargs["rope_cos"],
@@ -916,8 +990,19 @@ class PreparedShardedQSA:
         )
         runner = b12x_isoindex_module() if self.is_isoindex else qsa
         select_extra = {}
+        fused_pack = self.is_isoindex and self.mode == "group"
+        direct_row_out = self.is_isoindex and self.mode == "row"
         if self.is_isoindex:
             select_extra["return_scores"] = self.mode == "group"
+            if fused_pack:
+                select_extra.update(
+                    packed_out=send.view(torch.int32),
+                    shard_rank=self.rank_tensor,
+                    shard_page_groups=self.page_groups,
+                    shard_world_size=self.world_size,
+                )
+            elif direct_row_out:
+                select_extra["out_group_ids"] = send.view(torch.int32)
             if iso_req is not None:
                 select_extra.update(
                     iso_request_ids=iso_req,
@@ -934,13 +1019,66 @@ class PreparedShardedQSA:
             **select_extra,
         )
         if self.mode == "row":
-            send.view(torch.int32).copy_(selection.group_ids)
-        else:
+            if not direct_row_out:
+                send.view(torch.int32).copy_(selection.group_ids)
+        elif not fused_pack:
             _pack_group_candidates_kernel[(self.local_rows,)](
                 selection.group_ids, selection.scores, send.view(torch.int32), self.rank_tensor,
                 PAGE_GROUPS=self.page_groups, WORLD=self.world_size, TOPK=GROUP_BUDGET,
                 num_warps=8,
             )
+
+    def run_commit_and_select(self, reads, writes, send, workspace):
+        count = len(self.cache_read_names)
+        cache_bindings = dict(zip(self.cache_read_names, reads[:count], strict=True))
+        full_comp_table = cache_bindings["compressed_block_table"]
+        (
+            half_table, out_buf, sel_buf,
+            index_query, raw_index_key, request_ids, local_pos, rope_positions, local_seq_len,
+            iso_req, iso_pos, iso_seq,
+            commit_pos, commit_seq_len, commit_qsl, is_prefilling,
+            commit_iso_req, commit_iso_pos, commit_iso_seq, commit_iso_raw,
+        ) = reads[count:]
+        bind_kwargs = {
+            **cache_bindings,
+            **dict(zip(self.cache_mutable_fields, writes, strict=True)),
+            "main_block_table": half_table,
+            "compressed_block_table": half_table,
+            "output": out_buf[:self.local_rows],
+            "selected_positions": sel_buf[:self.local_rows],
+        }
+        binding = bind_qsa_plan(
+            self.select_plan,
+            scratch=workspace,
+            kwargs=bind_kwargs,
+            isoindex_lsb_bits=self.isoindex_lsb_bits,
+        )
+        b12x_isoindex_module().commit_and_select_groups(
+            binding,
+            index_query=index_query,
+            raw_index_key=raw_index_key,
+            request_ids=request_ids,
+            query_positions=local_pos,
+            rope_positions=rope_positions,
+            sequence_lengths=local_seq_len,
+            commit_compressed_block_table=full_comp_table,
+            commit_query_positions=commit_pos,
+            commit_sequence_lengths=commit_seq_len,
+            is_prefilling=is_prefilling,
+            iso_request_ids=iso_req,
+            iso_query_positions=iso_pos,
+            iso_sequence_lengths=iso_seq,
+            commit_iso_request_ids=commit_iso_req,
+            commit_iso_query_positions=commit_iso_pos,
+            commit_iso_sequence_lengths=commit_iso_seq,
+            commit_iso_raw_state_slot_ids=commit_iso_raw,
+            return_scores=True,
+            query_start_loc=None if self.single_token_per_request else commit_qsl,
+            packed_out=send.view(torch.int32),
+            shard_rank=self.rank_tensor,
+            shard_page_groups=self.page_groups,
+            shard_world_size=self.world_size,
+        )
 
     def run_attend(self, reads, output, workspace):
         n_common = len(self.common_constant_names)
@@ -1011,7 +1149,8 @@ class PreparedShardedQSA:
                     source, proj_values[1], proj_scales[1], None, None, proj_outputs[1],
                     proj_workspaces[1], "none", None, proj_plans[1], "any", **aux_extra,
                 )
-            self.run_cache_only(full_cache_reads, cache_writes, aux_workspace[:cache_ws_bytes])
+            if not self.group_fused_commit:
+                self.run_cache_only(full_cache_reads, cache_writes, aux_workspace[:cache_ws_bytes])
             if self.is_isoindex:
                 iso_req, iso_pos, iso_seq = aux_buffers[6:9]
             else:
@@ -1027,17 +1166,34 @@ class PreparedShardedQSA:
                 PAGE_GROUPS=self.page_groups, WORLD=self.world_size,
                 EMIT_ISO_SENTINELS=self.is_isoindex, num_warps=4,
             )
-            select_call_reads = common_constants + [
-                half_table, half_table, out_buf, selected_positions,
-                index_query, request_ids, local_pos, rope_positions, local_seq_len,
-            ]
-            if self.is_isoindex:
-                select_call_reads.extend((iso_req, iso_pos, iso_seq))
-            self.run_select(
-                select_call_reads,
-                send,
-                aux_workspace[:self.select_workspace_bytes],
-            )
+            if self.group_fused_commit:
+                dyn = dict(zip(self.dynamic_fields, full_cache_reads[count + 2:], strict=True))
+                fused_reads = list(cache_reads[:count]) + [
+                    half_table, out_buf, selected_positions,
+                    index_query, raw_index_key, request_ids, local_pos, rope_positions, local_seq_len,
+                    iso_req, iso_pos, iso_seq,
+                    query_positions, sequence_lengths, dyn["query_start_loc"], dyn["is_prefilling"],
+                    dyn["iso_request_ids"], dyn["iso_query_positions"],
+                    dyn["iso_sequence_lengths"], dyn["iso_raw_state_slot_ids"],
+                ]
+                self.run_commit_and_select(
+                    fused_reads,
+                    cache_writes,
+                    send,
+                    aux_workspace[:self.select_workspace_bytes],
+                )
+            else:
+                select_call_reads = common_constants + [
+                    half_table, half_table, out_buf, selected_positions,
+                    index_query, request_ids, local_pos, rope_positions, local_seq_len,
+                ]
+                if self.is_isoindex:
+                    select_call_reads.extend((iso_req, iso_pos, iso_seq))
+                self.run_select(
+                    select_call_reads,
+                    send,
+                    aux_workspace[:self.select_workspace_bytes],
+                )
             self.gather.run_eager(send, gathered)
             if self.world_size == 2:
                 _merge_and_expand_group_candidates_2_kernel[(self.tokens,)](
@@ -1233,10 +1389,51 @@ class PreparedShardedQSA:
         del cache_workspace
 
         common_constants = [bindings[name] for name in self.common_constant_names]
-        local_index_q = dynamic["index_query"].index_select(0, self.row_indices)
-        local_req = dynamic["request_ids"].index_select(0, self.row_indices)
-        local_pos = dynamic["query_positions"].index_select(0, self.row_indices)
-        local_rope = dynamic["rope_positions"].index_select(0, self.row_indices)
+        index_q = dynamic["index_query"]
+        rope = dynamic["rope_positions"]
+        if (
+            device.type == "cuda"
+            and index_q.ndim == 3
+            and index_q.shape[1:] == (4, 128)
+            and index_q.stride(1) == 128
+            and index_q.stride(2) == 1
+        ):
+            local_index_q = torch.empty((self.local_rows, 4, 128), dtype=index_q.dtype, device=device)
+            local_req = torch.empty((self.local_rows,), dtype=dynamic["request_ids"].dtype, device=device)
+            local_pos = torch.empty((self.local_rows,), dtype=dynamic["query_positions"].dtype, device=device)
+            rope_axes = int(rope.shape[1])
+            local_rope = torch.empty((self.local_rows, rope_axes), dtype=rope.dtype, device=device)
+            if self.has_iso_sentinels:
+                iso_req_in = dynamic["iso_request_ids"]
+                iso_pos_in = dynamic["iso_query_positions"]
+                local_iso_req = torch.empty((self.local_rows,), dtype=iso_req_in.dtype, device=device)
+                local_iso_pos = torch.empty((self.local_rows,), dtype=iso_pos_in.dtype, device=device)
+            else:
+                iso_req_in = dynamic["request_ids"]
+                iso_pos_in = dynamic["query_positions"]
+                local_iso_req = local_req
+                local_iso_pos = local_pos
+            _launch(
+                _gather_row_split_inputs_kernel,
+                (self.local_rows,),
+                (
+                    index_q, dynamic["request_ids"], dynamic["query_positions"], rope,
+                    iso_req_in, iso_pos_in, self.rank_tensor,
+                    local_index_q, local_req, local_pos, local_rope, local_iso_req, local_iso_pos,
+                    index_q.stride(0), rope.stride(0), rope.stride(1),
+                ),
+                ROW_BLOCK=ROW_BLOCK, WORLD=self.world_size,
+                AXES=rope_axes, HAS_ISO_SENTINELS=self.has_iso_sentinels,
+                num_warps=4,
+            )
+        else:
+            local_index_q = index_q.index_select(0, self.row_indices)
+            local_req = dynamic["request_ids"].index_select(0, self.row_indices)
+            local_pos = dynamic["query_positions"].index_select(0, self.row_indices)
+            local_rope = rope.index_select(0, self.row_indices)
+            if self.has_iso_sentinels:
+                local_iso_req = dynamic["iso_request_ids"].index_select(0, self.row_indices)
+                local_iso_pos = dynamic["iso_query_positions"].index_select(0, self.row_indices)
         select_workspace = torch.empty(self.select_workspace_bytes, dtype=torch.uint8, device=device)
         send = torch.empty(self.send_shape, dtype=torch.bfloat16, device=device)
         select_reads = common_constants + [
@@ -1245,8 +1442,6 @@ class PreparedShardedQSA:
             local_index_q, local_req, local_pos, local_rope, dynamic["sequence_lengths"],
         ]
         if self.has_iso_sentinels:
-            local_iso_req = dynamic["iso_request_ids"].index_select(0, self.row_indices)
-            local_iso_pos = dynamic["iso_query_positions"].index_select(0, self.row_indices)
             select_reads.extend((local_iso_req, local_iso_pos, dynamic["iso_sequence_lengths"]))
         _qsa_select_sharded_op(select_reads, send, select_workspace, self.handle)
         del select_workspace
@@ -1300,18 +1495,20 @@ class PreparedShardedQSA:
             return
 
         device = source.device
-        # 1) Update replicated compressed_k_cache and raw_k_ring on all ranks.
-        # Keep cache_workspace, select_workspace, and attend_workspace disjoint in lifetime
-        # so the CUDA graph pool reuses one buffer instead of holding them simultaneously.
-        cache_workspace = torch.empty(full_workspace_bytes, dtype=torch.uint8, device=device)
-        cache_reads = (
-            [bindings[name] for name in self.cache_read_names]
-            + [bindings["output"], bindings["selected_positions"]]
-            + [dynamic[name] for name in self.dynamic_fields]
-        )
+        # 1) Update replicated compressed_k_cache and raw_k_ring on all ranks
+        # (fused with query Prep inside commit_and_select_groups for single-token IsoIndex).
         cache_writes = [bindings[name] for name in self.cache_mutable_fields]
-        _qsa_cache_only_op(source, cache_reads, cache_writes, cache_workspace, self.handle)
-        del cache_workspace
+        if not self.group_fused_commit:
+            # Keep cache_workspace, select_workspace, and attend_workspace disjoint in lifetime
+            # so the CUDA graph pool reuses one buffer instead of holding them simultaneously.
+            cache_workspace = torch.empty(full_workspace_bytes, dtype=torch.uint8, device=device)
+            cache_reads = (
+                [bindings[name] for name in self.cache_read_names]
+                + [bindings["output"], bindings["selected_positions"]]
+                + [dynamic[name] for name in self.dynamic_fields]
+            )
+            _qsa_cache_only_op(source, cache_reads, cache_writes, cache_workspace, self.handle)
+            del cache_workspace
 
         # 2) Prepare rank-local selection inputs without rank-dependent Dynamo guards.
         common_constants = [bindings[name] for name in self.common_constant_names]
@@ -1353,13 +1550,27 @@ class PreparedShardedQSA:
         # 3) Run rank-local scoring & top-k selection on select_plan.
         select_workspace = torch.empty(self.select_workspace_bytes, dtype=torch.uint8, device=device)
         send = torch.empty(self.send_shape, dtype=torch.bfloat16, device=device)
-        select_reads = common_constants + [
-            main_table, comp_table, bindings["output"], bindings["selected_positions"],
-            local_index_q, local_req, local_pos, local_rope, local_seq_len,
-        ]
-        if self.is_isoindex:
-            select_reads.extend((iso_req, iso_pos, iso_seq_len))
-        _qsa_select_sharded_op(select_reads, send, select_workspace, self.handle)
+        if self.group_fused_commit:
+            fused_reads = [bindings[name] for name in self.cache_read_names] + [
+                half_table, bindings["output"], bindings["selected_positions"],
+                local_index_q, dynamic["raw_index_key"], local_req, local_pos, local_rope, local_seq_len,
+                iso_req, iso_pos, iso_seq_len,
+                dynamic["query_positions"], dynamic["sequence_lengths"],
+                dynamic["query_start_loc"], dynamic["is_prefilling"],
+                dynamic["iso_request_ids"], dynamic["iso_query_positions"],
+                dynamic["iso_sequence_lengths"], dynamic["iso_raw_state_slot_ids"],
+            ]
+            _qsa_commit_and_select_sharded_op(
+                source, fused_reads, cache_writes, send, select_workspace, self.handle
+            )
+        else:
+            select_reads = common_constants + [
+                main_table, comp_table, bindings["output"], bindings["selected_positions"],
+                local_index_q, local_req, local_pos, local_rope, local_seq_len,
+            ]
+            if self.is_isoindex:
+                select_reads.extend((iso_req, iso_pos, iso_seq_len))
+            _qsa_select_sharded_op(select_reads, send, select_workspace, self.handle)
         del select_workspace
 
         # 4) Gather sharded selection across TP ranks.

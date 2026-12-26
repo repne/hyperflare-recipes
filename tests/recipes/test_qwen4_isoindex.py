@@ -2662,12 +2662,12 @@ def test_prepared_sharded_qsa_isoindex_runtime_contracts_cpu(monkeypatch):
     send_row = torch.zeros(row_obj.send_shape, dtype=torch.bfloat16)
     row_obj.run_select(common + tail, send_row, torch.zeros(64, dtype=torch.uint8))
     assert select_calls[-1]["return_scores"] is False
+    assert select_calls[-1]["out_group_ids"].data_ptr() == send_row.data_ptr()
     assert select_calls[-1]["iso_request_ids"] is iso_req
     assert select_calls[-1]["iso_query_positions"] is iso_pos
     assert select_calls[-1]["iso_sequence_lengths"] is iso_seq
-    assert send_row.view(torch.int32).tolist() == [list(range(512)), list(range(512, 1024))]
 
-    # group mode forwards return_scores=True and invokes _pack_group_candidates_kernel.
+    # group mode fuses packing into select_groups (forwarding packed_out/shard_rank) and skips _pack_group_candidates_kernel.
     pack_called = []
     monkeypatch.setattr(
         sharded_mod,
@@ -2679,8 +2679,11 @@ def test_prepared_sharded_qsa_isoindex_runtime_contracts_cpu(monkeypatch):
     grp_obj.run_select(common + tail, send_grp, torch.zeros(64, dtype=torch.uint8))
     assert select_calls[-1]["return_scores"] is True
     assert select_calls[-1]["iso_request_ids"] is iso_req
-    assert len(pack_called) == 1
-    assert pack_called[0][1]["PAGE_GROUPS"] == 32
+    assert select_calls[-1]["packed_out"].data_ptr() == send_grp.data_ptr()
+    assert select_calls[-1]["shard_rank"] is grp_obj.rank_tensor
+    assert select_calls[-1]["shard_page_groups"] == 32
+    assert select_calls[-1]["shard_world_size"] == 2
+    assert len(pack_called) == 0
 
     # 2. start_group_selection allocates IsoIndex sentinel aux_buffers, slices 1-axis rope, and retains keepalive.
     async_calls: list[tuple] = []
@@ -2783,6 +2786,45 @@ def test_isoindex_triton_kernels_compile_offline_sm120_and_sm121(capability):
             options=options,
         )
         assert compiled.asm["ptx"]
+
+    # 1b. _gather_row_split_inputs_kernel and _expand_row_split_groups_kernel across TP2/TP4 and axes=1/3.
+    gather_sig = {
+        "IndexQ": "*bf16", "Req": "*i64", "Pos": "*i64", "Rope": "*i64",
+        "IsoReq": "*i64", "IsoPos": "*i64", "Rank": "*i64",
+        "OutIndexQ": "*bf16", "OutReq": "*i64", "OutPos": "*i64", "OutRope": "*i64",
+        "OutIsoReq": "*i64", "OutIsoPos": "*i64",
+        "iq_stride0": "i32", "rope_stride0": "i32", "rope_stride1": "i32",
+    }
+    for world, axes, has_iso in ((2, 1, True), (4, 3, False)):
+        assert triton_compiler.compile(
+            triton_compiler.ASTSource(
+                fn=qsa_sharded._gather_row_split_inputs_kernel,
+                signature=gather_sig,
+                constexprs={
+                    "ROW_BLOCK": 32, "WORLD": world,
+                    "AXES": axes, "HAS_ISO_SENTINELS": has_iso,
+                },
+            ),
+            target=target,
+            options=options,
+        ).asm["ptx"]
+    expand_sig = {
+        "GatheredIds": "*i32", "RequestIds": "*i64", "QueryPositions": "*i64",
+        "SeqLengths": "*i32", "SelectedPositions": "*i32",
+        "gathered_stride": "i32", "selected_stride": "i32",
+    }
+    assert triton_compiler.compile(
+        triton_compiler.ASTSource(
+            fn=qsa_sharded._expand_row_split_groups_kernel,
+            signature=expand_sig,
+            constexprs={
+                "WORLD": 2, "ROW_BLOCK": 32, "GROUP_BUDGET": 512,
+                "COMPRESS_RATIO": 4, "SELECTION_WIDTH": 2051, "BLOCK_W": 2048,
+            },
+        ),
+        target=target,
+        options={"num_warps": 8},
+    ).asm["ptx"]
 
     # 2. decoder_state._metadata with PAGE_SIZE=128 and HAS_ISOINDEX=True.
     meta_sig = {

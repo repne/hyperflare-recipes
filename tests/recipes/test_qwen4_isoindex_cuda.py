@@ -1704,9 +1704,10 @@ def test_qsa_calibration_observer_requires_non_cache_only_attention_cuda():
 
 @CUDA
 @pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("single_token", [False, True])
 @torch.no_grad()
-def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
-    """PreparedShardedQSA(mode='group', is_isoindex=True) runs serial and overlapped capture on SM120."""
+def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap, single_token):
+    """PreparedShardedQSA(mode='group', is_isoindex=True) runs multi-token and single-token fused capture on SM120."""
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
     b12x_isoindex = pytest.importorskip("b12x.attention.isoindex")
     device = torch.device("cuda", 0)
@@ -1749,20 +1750,20 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
 
     monkeypatch.setattr(qsa_sharded, "PreparedAllGather", _StubAllGather)
 
-    gauges_path = tmp_path / f"iso_sharded_group_{int(overlap)}.safetensors"
+    gauges_path = tmp_path / f"iso_sharded_group_{int(overlap)}_{int(single_token)}.safetensors"
     b12x_isoindex.save_gauges({3: b12x_isoindex.build_identity_gauge("cpu")}, gauges_path)
     sidecar = IsoIndexSidecar.load(
         lsb_bits=4, z_param=1.0, device=device, qsa_layers=(3,), gauges_path=gauges_path
     )
 
-    tokens, batch, context, pages = 8, 2, 1024, 8
+    tokens, batch, context, pages = (4, 4, 1024, 8) if single_token else (8, 2, 1024, 8)
     module, weights, source, scratch, state, metadata, rotary = _make_synthetic_qsa_attention_inputs(
         device,
         tokens=tokens,
         batch=batch,
         context=context,
         pages=pages,
-        slots=4,
+        slots=batch + 2,
         lsb_bits=4,
         position_axes=1,
         q_heads=8,
@@ -1772,7 +1773,7 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
     arena = ScratchArena(device, overlap=overlap)
     session = preparation_session(
         device=device,
-        checkpoint=f"test-qwen4-isoindex-group-{int(overlap)}",
+        checkpoint=f"test-qwen4-isoindex-group-{int(overlap)}-{int(single_token)}",
         compile_workers=1,
         autotune_effort="off",
     )
@@ -1787,7 +1788,7 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
             metadata,
             rotary,
             session=session,
-            name=f"test_iso_group_{int(overlap)}",
+            name=f"test_iso_group_{int(overlap)}_{int(single_token)}",
             workspace=arena,
             projection_workspace=arena,
             max_cache_pages=pages * 2,
@@ -1797,12 +1798,13 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
             isoindex_gauge=sidecar.layers[3],
             isoindex_tables=sidecar.tables,
             isoindex_z=1.0,
-            single_token_per_request=False,
+            single_token_per_request=single_token,
         )
         assert attn.sharded is not None
         assert attn.sharded.is_isoindex is True
         assert attn.sharded.mode == "group"
         assert attn.sharded.overlap is overlap
+        assert attn.sharded.group_fused_commit is True
         assert attn.sharded.local_rows == tokens
 
         attn.functional(session=session)
@@ -1815,23 +1817,38 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
         metadata.compressed_block_table[0, :4].copy_(torch.arange(4, dtype=torch.int32, device=device))
         metadata.main_block_table[1, :4].copy_(torch.arange(4, 8, dtype=torch.int32, device=device))
         metadata.compressed_block_table[1, :4].copy_(torch.arange(4, 8, dtype=torch.int32, device=device))
-        metadata.raw_state_slot_ids.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        metadata.raw_state_slot_ids.fill_(-1)
+        metadata.raw_state_slot_ids[:2].copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
 
-        live_req = torch.tensor([0, 0, 0, 0, 1, 1, -1, -1], dtype=torch.int64, device=device)
-        live_pos = torch.tensor([0, 1, 2, 3, 0, 1, -1, -1], dtype=torch.int64, device=device)
+        if single_token:
+            live_count = 2
+            live_req = torch.tensor([0, 1, -1, -1], dtype=torch.int64, device=device)
+            live_pos = torch.tensor([3, 5, -1, -1], dtype=torch.int64, device=device)
+            metadata.slot_mapping.copy_(torch.tensor([3, 517, -1, -1], dtype=torch.int64, device=device))
+            metadata.sequence_lengths.copy_(torch.tensor([4, 6, 0, 0], dtype=torch.int32, device=device))
+            metadata.query_start_loc.copy_(torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=device))
+            metadata.num_accepted_tokens.copy_(torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device))
+            metadata.iso_request_ids.copy_(torch.tensor([0, 1, batch, batch], dtype=torch.int64, device=device))
+            metadata.iso_query_positions.copy_(torch.tensor([3, 5, 0, 0], dtype=torch.int64, device=device))
+            metadata.iso_sequence_lengths.copy_(torch.tensor([4, 6, 0, 0, 0], dtype=torch.int32, device=device))
+            metadata.iso_raw_state_slot_ids.copy_(torch.tensor([1, 2, -1, -1, -1], dtype=torch.int64, device=device))
+        else:
+            live_count = 6
+            live_req = torch.tensor([0, 0, 0, 0, 1, 1, -1, -1], dtype=torch.int64, device=device)
+            live_pos = torch.tensor([0, 1, 2, 3, 0, 1, -1, -1], dtype=torch.int64, device=device)
+            metadata.slot_mapping.copy_(torch.tensor([0, 1, 2, 3, 512, 513, -1, -1], dtype=torch.int64, device=device))
+            metadata.sequence_lengths.copy_(torch.tensor([4, 2], dtype=torch.int32, device=device))
+            metadata.query_start_loc.copy_(torch.tensor([0, 4, 6], dtype=torch.int32, device=device))
+            metadata.num_accepted_tokens.copy_(torch.tensor([1, 1], dtype=torch.int32, device=device))
+            metadata.iso_request_ids.copy_(torch.tensor([0, 0, 0, 0, 1, 1, batch, batch], dtype=torch.int64, device=device))
+            metadata.iso_query_positions.copy_(torch.tensor([0, 1, 2, 3, 0, 1, 0, 0], dtype=torch.int64, device=device))
+            metadata.iso_sequence_lengths.copy_(torch.tensor([4, 2, 0], dtype=torch.int32, device=device))
+            metadata.iso_raw_state_slot_ids.copy_(torch.tensor([1, 2, -1], dtype=torch.int64, device=device))
         metadata.request_ids.copy_(live_req)
         metadata.query_positions.copy_(live_pos)
         metadata.rope_positions.fill_(-1)
-        metadata.rope_positions[:6].copy_(live_pos[:6, None].expand(6, 3))
-        metadata.slot_mapping.copy_(torch.tensor([0, 1, 2, 3, 512, 513, -1, -1], dtype=torch.int64, device=device))
-        metadata.sequence_lengths.copy_(torch.tensor([4, 2], dtype=torch.int32, device=device))
-        metadata.query_start_loc.copy_(torch.tensor([0, 4, 6], dtype=torch.int32, device=device))
-        metadata.num_accepted_tokens.copy_(torch.tensor([1, 1], dtype=torch.int32, device=device))
+        metadata.rope_positions[:live_count].copy_(live_pos[:live_count, None].expand(live_count, 3))
         metadata.is_prefilling.zero_()
-        metadata.iso_request_ids.copy_(torch.tensor([0, 0, 0, 0, 1, 1, batch, batch], dtype=torch.int64, device=device))
-        metadata.iso_query_positions.copy_(torch.tensor([0, 1, 2, 3, 0, 1, 0, 0], dtype=torch.int64, device=device))
-        metadata.iso_sequence_lengths.copy_(torch.tensor([4, 2, 0], dtype=torch.int32, device=device))
-        metadata.iso_raw_state_slot_ids.copy_(torch.tensor([1, 2, -1], dtype=torch.int64, device=device))
 
         resized = state.resize_pages_for_preparation(pages * 2)
         attn.rebind_pages_for_preparation(resized)
@@ -1846,7 +1863,7 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
         with torch.cuda.stream(stream):
             run_sharded()
         stream.synchronize()
-        assert torch.isfinite(out_buf[:6]).all()
+        assert torch.isfinite(out_buf[:live_count]).all()
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
@@ -1857,7 +1874,7 @@ def test_isoindex_sharded_qsa_group_mode_cuda(tmp_path, monkeypatch, overlap):
             graph.replay()
             torch.cuda.synchronize(device)
             assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
-            assert torch.isfinite(out_buf[:6]).all()
+            assert torch.isfinite(out_buf[:live_count]).all()
         finally:
             graph.reset()
     finally:
