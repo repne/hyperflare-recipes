@@ -490,7 +490,7 @@ def _expand_row_split_groups_kernel(
     gathered_stride, selected_stride,
     WORLD: tl.constexpr, ROW_BLOCK: tl.constexpr,
     GROUP_BUDGET: tl.constexpr, COMPRESS_RATIO: tl.constexpr,
-    SELECTION_WIDTH: tl.constexpr, BLOCK_W: tl.constexpr,
+    SELECTION_WIDTH: tl.constexpr,
 ):
     # Fuses 32-row interleaved block unshuffle with single-load [512, 4] group-to-position expansion.
     row = tl.program_id(0)
@@ -817,6 +817,7 @@ class PreparedShardedQSA:
             and self.is_isoindex
             and self.isoindex_position_axes == 1
             and self.has_iso_sentinels
+            and self.tokens <= DECODE_MAX_ROWS
         )
         self.selection_only = attention.sparse is not None
         # RoCE collectives must all be captured on one stream, so group-split QSA
@@ -1713,7 +1714,7 @@ class PreparedShardedQSA:
             ),
             WORLD=self.world_size, ROW_BLOCK=ROW_BLOCK,
             GROUP_BUDGET=GROUP_BUDGET, COMPRESS_RATIO=COMPRESS_RATIO,
-            SELECTION_WIDTH=SELECTION_WIDTH, BLOCK_W=triton.next_power_of_2(SELECTION_WIDTH),
+            SELECTION_WIDTH=SELECTION_WIDTH,
             num_warps=8,
         )
         if not self.selection_only:

@@ -2819,7 +2819,7 @@ def test_isoindex_triton_kernels_compile_offline_sm120_and_sm121(capability):
             signature=expand_sig,
             constexprs={
                 "WORLD": 2, "ROW_BLOCK": 32, "GROUP_BUDGET": 512,
-                "COMPRESS_RATIO": 4, "SELECTION_WIDTH": 2051, "BLOCK_W": 2048,
+                "COMPRESS_RATIO": 4, "SELECTION_WIDTH": 2051,
             },
         ),
         target=target,
