@@ -30,7 +30,7 @@ from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
-from .attention_overlap import ConcurrentAttention, FunctionalQSA
+from .attention_overlap import AsyncIsoIndexAttention, ConcurrentAttention, FunctionalQSA
 from .isoindex import (
     IsoIndexQSAState,
     QSAPageFieldSpec,
@@ -744,21 +744,44 @@ class PreparedAttention:
             )
             if use_sharded else None
         )
+        async_isoindex = (
+            self.isoindex_enabled
+            and not cache_only
+            and not use_sharded
+            and self.tokens <= 128
+            and source.is_cuda
+            and isinstance(workspace, ScratchArena)
+            and workspace is projection_workspace
+            and workspace.overlap
+        )
         self.parallel_projections = (
             ParallelProjections(
                 self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"],
                 session=session, workspace=workspace,
             )
-            if (self.sharded is not None and self.sharded.overlap
+            if (((self.sharded is not None and self.sharded.overlap) or async_isoindex)
                 and not self.accepts_input_encoded and workspace is projection_workspace
                 and ParallelProjections.supports(
                     self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
                 ))
             else None
         )
-        self.concurrent = (ConcurrentAttention(self, session=session, workspace=workspace)
-                           if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
-                           else None)
+        self.async_isoindex = (
+            AsyncIsoIndexAttention(
+                self, workspace=workspace, parallel_projections=self.parallel_projections,
+            )
+            if async_isoindex
+            else None
+        )
+        self.concurrent = (
+            self.async_isoindex
+            if self.async_isoindex is not None
+            else (
+                ConcurrentAttention(self, session=session, workspace=workspace)
+                if not use_sharded and not self.accepts_input_encoded and concurrent and workspace.overlap
+                else None
+            )
+        )
 
     def _rope_positions(self, metadata) -> torch.Tensor:
         if self.isoindex_enabled and self.isoindex_position_axes == 1:
@@ -1101,6 +1124,8 @@ class PreparedAttention:
                 self.pre_gather_runtime(source, metadata, input_encoded_bases=input_encoded_bases)
             )
         pending_sharded = None
+        pending_isoindex = None
+        observer = getattr(self, "_calibration_observer", None)
         if self.sharded is not None and self.sharded.overlap:
             if self.parallel_projections is not None and input_encoded_bases is None:
                 projected_qkv, pending_sharded = self.sharded.start_group_selection(
@@ -1114,7 +1139,20 @@ class PreparedAttention:
                 )
                 projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
             projection_workspaces = None
-        elif self.concurrent is None or input_encoded_bases is not None:
+        elif self.async_isoindex is not None and observer is None:
+            if self.parallel_projections is not None and input_encoded_bases is None:
+                projected_qkv, pending_isoindex = self.async_isoindex.start_selection(
+                    source, None, metadata, self.constants, self.workspace_bytes,
+                    parallel_projections=self.parallel_projections,
+                )
+            else:
+                projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
+                _, pending_isoindex = self.async_isoindex.start_selection(
+                    source, projected_index, metadata, self.constants, self.workspace_bytes,
+                )
+                projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
+            projection_workspaces = None
+        elif self.concurrent is None or self.async_isoindex is not None or input_encoded_bases is not None:
             projected_index = self._call_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
             projected_qkv = self._call_input_proj("qkv_proj", source, input_encoded_bases)
             projection_workspaces = None
@@ -1124,6 +1162,10 @@ class PreparedAttention:
         if pending_sharded is not None:
             attended, selected = self.sharded.finish_group_selection(
                 pending_sharded, query, metadata, self.workspace_bytes,
+            )
+        elif pending_isoindex is not None:
+            attended, selected = self.async_isoindex.finish_selection(
+                pending_isoindex, query, metadata,
             )
         else:
             attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
@@ -1138,7 +1180,6 @@ class PreparedAttention:
                 raw_index_key=projected_index[:, 512:],
                 metadata=metadata,
             )
-            observer = getattr(self, "_calibration_observer", None)
             if observer is not None:
                 observer(dynamic["index_query"], metadata)
             if self.sharded is not None:

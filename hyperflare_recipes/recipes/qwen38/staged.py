@@ -265,6 +265,7 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
             "qsa",
             attention.cache_only,
             attention.concurrent is not None,
+            getattr(attention, "async_isoindex", None) is not None,
             attention.sparse is not None,
             sharded_mode,
             attention.parallel_projections is not None,
