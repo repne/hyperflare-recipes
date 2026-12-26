@@ -1151,6 +1151,20 @@ def test_isoindex_sharded_qsa_workspace_and_decode_eligibility_cpu():
             name="iso_invalid",
             workspace=None,
         )
+    for bad_tokens in (0, qsa_sharded.DECODE_MAX_ROWS + 1):
+        bad_attention = SimpleNamespace(**{**attention.__dict__, "tokens": bad_tokens})
+        with pytest.raises(ValueError, match=f"tokens <= {qsa_sharded.DECODE_MAX_ROWS}"):
+            qsa_sharded.PreparedShardedQSA(
+                bad_attention,
+                mode="group",
+                rank=0,
+                world_size=2,
+                gather_runtime=SimpleNamespace(),
+                coordinator=None,
+                session=None,
+                name="iso_group_too_wide",
+                workspace=None,
+            )
 
 
 def test_isoindex_preparation_config_and_identity():

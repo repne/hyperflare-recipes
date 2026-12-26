@@ -816,6 +816,10 @@ class PreparedShardedQSA:
             raise ValueError(f"unsupported QSA shard mode: {mode!r}")
         if world_size not in (2, 4) or not 0 <= rank < world_size:
             raise ValueError("sharded QSA selection requires TP2 or TP4")
+        if mode == "group" and not 0 < attention.tokens <= DECODE_MAX_ROWS:
+            raise ValueError(
+                f"group-split QSA selection requires 1 <= tokens <= {DECODE_MAX_ROWS}, got {attention.tokens}"
+            )
         self.attention = attention
         self.mode = mode
         self.rank = rank
