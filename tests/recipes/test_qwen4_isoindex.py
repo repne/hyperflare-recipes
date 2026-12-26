@@ -2818,7 +2818,7 @@ def test_isoindex_triton_kernels_compile_offline_sm120_and_sm121(capability):
             fn=qsa_sharded._expand_row_split_groups_kernel,
             signature=expand_sig,
             constexprs={
-                "WORLD": 2, "ROW_BLOCK": 32, "GROUP_BUDGET": 512,
+                "BATCH": 2, "WORLD": 2, "ROW_BLOCK": 32, "GROUP_BUDGET": 512,
                 "COMPRESS_RATIO": 4, "SELECTION_WIDTH": 2051,
             },
         ),
@@ -2904,3 +2904,111 @@ def test_isoindex_triton_kernels_compile_offline_sm120_and_sm121(capability):
         target=target,
         options=options,
     ).asm["ptx"]
+
+
+def test_qsa_state_dataclass_fields_exclude_class_metadata_cpu():
+    """PAGE_FIELD_SPECS and PAGE_FIELDS stay plain class attributes absent from __dataclass_fields__."""
+    assert tuple(QSAState.__dataclass_fields__) == (
+        "main_k_cache",
+        "main_v_cache",
+        "compressed_k_cache",
+        "raw_k_ring",
+        "raw_logical_positions",
+        "raw_rope_positions",
+        "raw_interval_start_positions",
+    )
+    assert tuple(IsoIndexQSAState.__dataclass_fields__) == (
+        "main_k_cache",
+        "main_v_cache",
+        "isoindex_msb",
+        "isoindex_lsb",
+        "isoindex_scale",
+        "raw_k_ring",
+        "raw_logical_positions",
+        "raw_rope_positions",
+        "raw_interval_start_positions",
+        "lsb_bits",
+    )
+    assert "PAGE_FIELD_SPECS" not in QSAState.__dataclass_fields__
+    assert "PAGE_FIELDS" not in QSAState.__dataclass_fields__
+    assert "PAGE_FIELD_SPECS" not in IsoIndexQSAState.__dataclass_fields__
+    assert "PAGE_FIELDS" not in IsoIndexQSAState.__dataclass_fields__
+
+
+def test_staged_attn_structural_tag_distinguishes_sharded_isoindex_modes_cpu():
+    """Sharded QSA tags separate decode single-token, multi-token verify, and unfused paths."""
+    staged_mod = _require_module("hyperflare_recipes.recipes.qwen38.staged")
+
+    def _sharded_attn(*, single_token, native_strided, group_fused, overlap=False):
+        return SimpleNamespace(
+            cache_only=False,
+            concurrent=None,
+            async_isoindex=None,
+            sparse=None,
+            sharded=SimpleNamespace(
+                mode="group",
+                overlap=overlap,
+                single_token_per_request=single_token,
+                native_strided_shard=native_strided,
+                group_fused_commit=group_fused,
+            ),
+            parallel_projections=None,
+            isoindex_enabled=True,
+            isoindex_lsb_bits=4,
+            isoindex_position_axes=1,
+            isoindex_z=1.0,
+            isoindex_single_token=False,
+        )
+
+    tags = {
+        staged_mod._attn_structural_tag(
+            _sharded_attn(single_token=True, native_strided=True, group_fused=True),
+            is_qsa=True,
+        ),
+        staged_mod._attn_structural_tag(
+            _sharded_attn(single_token=False, native_strided=True, group_fused=True),
+            is_qsa=True,
+        ),
+        staged_mod._attn_structural_tag(
+            _sharded_attn(single_token=False, native_strided=True, group_fused=False),
+            is_qsa=True,
+        ),
+        staged_mod._attn_structural_tag(
+            _sharded_attn(single_token=True, native_strided=False, group_fused=True),
+            is_qsa=True,
+        ),
+        staged_mod._attn_structural_tag(
+            _sharded_attn(single_token=True, native_strided=True, group_fused=True, overlap=True),
+            is_qsa=True,
+        ),
+    }
+    assert len(tags) == 5
+
+
+def test_isoindex_group_fused_commit_single_slice_capacity_guard_cpu():
+    """Group fused commit accepts 1M TP2/TP4 decode and verify and rejects multi-slice shapes."""
+    # Standard 1M Qwen4 context fits in one slice for both decode and multi-token verify at TP2/TP4.
+    for world_size in (2, 4):
+        for tokens in (1, 16, 64, 128):
+            assert qsa_sharded.isoindex_group_fused_commit_supported(
+                tokens=tokens, context=1048576, world_size=world_size,
+                single_token_per_request=True, z_param=1.0,
+            )
+            assert qsa_sharded.isoindex_group_fused_commit_supported(
+                tokens=tokens, context=1048576, world_size=world_size,
+                single_token_per_request=False, z_param=1.0,
+            )
+            assert qsa_sharded.isoindex_group_fused_commit_supported(
+                tokens=tokens, context=1048576, world_size=world_size,
+                single_token_per_request=False, z_param=4.0,
+            )
+    # Rows above DECODE_MAX_ROWS or multi-verify exceeding single-slice scratch cap fall back.
+    assert not qsa_sharded.isoindex_group_fused_commit_supported(
+        tokens=129, context=1048576, world_size=2, single_token_per_request=True, z_param=1.0
+    )
+    assert not qsa_sharded.isoindex_group_fused_commit_supported(
+        tokens=64, context=2097152, world_size=2, single_token_per_request=False, z_param=4.0
+    )
+    assert qsa_sharded.isoindex_group_fused_commit_supported(
+        tokens=64, context=2097152, world_size=2, single_token_per_request=True, z_param=4.0
+    )

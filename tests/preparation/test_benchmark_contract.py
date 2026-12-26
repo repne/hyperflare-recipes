@@ -88,6 +88,40 @@ def test_tether_ple_lookup_has_only_one_candidate():
             assert [candidate.backend for _, candidate in plan.contract.iterate(space)] == ["triton"]
 
 
+def test_qwen4_cache_only_isoindex_override_is_pinned():
+    """Verify the cache-only IsoIndex override pins a valid configuration in the contract space."""
+    import pytest
+
+    isoindex = pytest.importorskip("b12x.attention.isoindex")
+    caps = isoindex.Caps(
+        device="cuda:0",
+        max_batch=1,
+        kv_dtype=torch.float8_e4m3fn,
+        max_raw_state_slots=2,
+        max_q_rows=512,
+        max_seq_len=1024,
+        num_main_cache_pages=8,
+        num_compressed_cache_pages=8,
+        main_page_size=128,
+        compressed_page_size=32,
+        max_speculative_tokens=0,
+        position_axes=1,
+        q_heads=16,
+        kv_heads=2,
+        rms_norm_eps=1e-6,
+        selected_forward_fp8=False,
+        lsb_bits=4,
+        z_param=1.0,
+        single_token_per_request=False,
+        score_workspace_bytes=1,
+    )
+    override = isoindex.IsoIndexConfig(backend="cutedsl", sparse_gqa_direct_kv_warps=2)
+    plan = isoindex.plan(caps, override=override)
+    space = plan.contract.configure(plan.query, device=None)
+    assert plan.override == override
+    assert override in [candidate for _, candidate in plan.contract.iterate(space)]
+
+
 def test_glm54_fixed_plans_have_only_one_candidate():
     """Verify GLM-5.4 fixed allowlisted plans expose a single backend candidate."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -223,7 +257,10 @@ _REVIEWED: dict[str, dict[str, int]] = {
     },
     "recipes.kimi31.local_slots": {"PreparedLocalSlots:plan": 1},
     "recipes.mistral5.attention": {"PreparedSparseMQA:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
-    "recipes.qwen38.attention": {"PreparedAttention:self.writer": 1},
+    "recipes.qwen38.attention": {
+        "PreparedAttention": 1,  # Pinned cache-only IsoIndex override verified below.
+        "PreparedAttention:self.writer": 1,
+    },
     "recipes.qwen38.ple": {"PreparedPLE:plan": 1},
     "recipes.qwen38.qsa_sharded": {"PreparedShardedQSA:self.select_plan": 1},
     "recipes.qwen38.tether": {"PreparedTetherPLELookup": 1},  # Fixed Triton lookup verified above.

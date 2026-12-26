@@ -260,7 +260,17 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
     if attention is None:
         return ("none",)
     if is_qsa:
-        sharded_mode = None if attention.sharded is None else (attention.sharded.mode, attention.sharded.overlap)
+        sharded_mode = (
+            None
+            if attention.sharded is None
+            else (
+                attention.sharded.mode,
+                attention.sharded.overlap,
+                getattr(attention.sharded, "single_token_per_request", False),
+                getattr(attention.sharded, "native_strided_shard", False),
+                getattr(attention.sharded, "group_fused_commit", False),
+            )
+        )
         return (
             "qsa",
             attention.cache_only,

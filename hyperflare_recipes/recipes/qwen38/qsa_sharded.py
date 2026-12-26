@@ -269,16 +269,17 @@ def _merge_and_expand_group_candidates_2_kernel(
 
     req = tl.load(RequestIds + row).to(tl.int64)
     real = req >= 0
-    eligible = tl.where(real, tl.load(GlobalEligible + row), 0)
+    position = tl.load(QueryPositions + row).to(tl.int64)
+    active = real & (position >= 0)
+    eligible = tl.where(active, tl.load(GlobalEligible + row), 0)
     selected_groups = tl.minimum(eligible, TOPK)
     expanded_count = selected_groups * COMPRESS_RATIO
-    position = tl.load(QueryPositions + row).to(tl.int64)
     tail_start = ((position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_length = tl.where(real, tl.maximum(position + 1 - tail_start, 0), 0)
+    tail_length = tl.where(active, tl.maximum(position + 1 - tail_start, 0), 0)
 
     lanes = tl.arange(0, COMPRESS_RATIO)[None, :]
     cols = idx[:, None] * COMPRESS_RATIO + lanes
-    expanded = final_gid[:, None] * COMPRESS_RATIO + lanes
+    expanded = tl.where(final_gid[:, None] >= 0, final_gid[:, None] * COMPRESS_RATIO + lanes, -1)
     tail_col = cols - expanded_count
     in_tail = (tail_col >= 0) & (tail_col < tail_length)
     vals = tl.where(
@@ -333,11 +334,11 @@ def _merge_and_expand_isoindex_2_kernel(
     selected_groups = tl.minimum(eligible, TOPK)
     expanded_count = selected_groups * COMPRESS_RATIO
     tail_start = ((position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_length = tl.where(real, tl.maximum(position + 1 - tail_start, 0), 0)
+    tail_length = tl.where(active, tl.maximum(position + 1 - tail_start, 0), 0)
 
     lanes = tl.arange(0, COMPRESS_RATIO)[None, :]
     cols = idx[:, None] * COMPRESS_RATIO + lanes
-    expanded = final_gid[:, None] * COMPRESS_RATIO + lanes
+    expanded = tl.where(final_gid[:, None] >= 0, final_gid[:, None] * COMPRESS_RATIO + lanes, -1)
     tail_col = cols - expanded_count
     in_tail = (tail_col >= 0) & (tail_col < tail_length)
     vals = tl.where(
@@ -385,7 +386,9 @@ def _expand_groups_kernel(
     col_mask = columns < SELECTION_WIDTH
     req = tl.load(RequestIds + row).to(tl.int64)
     real = req >= 0
-    eligible = tl.where(real, tl.load(GlobalEligible + row), 0)
+    position = tl.load(QueryPositions + row).to(tl.int64)
+    active = real & (position >= 0)
+    eligible = tl.where(active, tl.load(GlobalEligible + row), 0)
     selected_groups = tl.minimum(eligible, GROUP_BUDGET)
     expanded_count = selected_groups * COMPRESS_RATIO
     group_cols = columns // COMPRESS_RATIO
@@ -394,10 +397,9 @@ def _expand_groups_kernel(
         mask=col_mask & (columns < expanded_count),
         other=-1,
     )
-    expanded = group_ids * COMPRESS_RATIO + columns % COMPRESS_RATIO
-    position = tl.load(QueryPositions + row).to(tl.int64)
+    expanded = tl.where(group_ids >= 0, group_ids * COMPRESS_RATIO + columns % COMPRESS_RATIO, -1)
     tail_start = ((position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_length = tl.where(real, tl.maximum(position + 1 - tail_start, 0), 0)
+    tail_length = tl.where(active, tl.maximum(position + 1 - tail_start, 0), 0)
     tail_col = columns - expanded_count
     in_tail = (tail_col >= 0) & (tail_col < tail_length)
     result = tl.where(
@@ -436,9 +438,9 @@ def _expand_isoindex_groups_kernel(
         mask=col_mask & (columns < expanded_count),
         other=-1,
     )
-    expanded = group_ids * COMPRESS_RATIO + columns % COMPRESS_RATIO
+    expanded = tl.where(group_ids >= 0, group_ids * COMPRESS_RATIO + columns % COMPRESS_RATIO, -1)
     tail_start = ((position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_length = tl.where(real, tl.maximum(position + 1 - tail_start, 0), 0)
+    tail_length = tl.where(active, tl.maximum(position + 1 - tail_start, 0), 0)
     tail_col = columns - expanded_count
     in_tail = (tail_col >= 0) & (tail_col < tail_length)
     result = tl.where(
@@ -488,7 +490,7 @@ def _gather_row_split_inputs_kernel(
 def _expand_row_split_groups_kernel(
     GatheredIds, RequestIds, QueryPositions, SeqLengths, SelectedPositions,
     gathered_stride, selected_stride,
-    WORLD: tl.constexpr, ROW_BLOCK: tl.constexpr,
+    BATCH: tl.constexpr, WORLD: tl.constexpr, ROW_BLOCK: tl.constexpr,
     GROUP_BUDGET: tl.constexpr, COMPRESS_RATIO: tl.constexpr,
     SELECTION_WIDTH: tl.constexpr,
 ):
@@ -498,8 +500,9 @@ def _expand_row_split_groups_kernel(
     req = tl.load(RequestIds + row).to(tl.int64)
     real = req >= 0
     position = tl.load(QueryPositions + row).to(tl.int64)
-    seq_len = tl.load(SeqLengths + req, mask=real, other=0).to(tl.int64)
-    eligible = tl.where(real, tl.minimum(tl.maximum(position + 1, 0) // COMPRESS_RATIO, tl.maximum(seq_len, 0) // COMPRESS_RATIO), 0)
+    active = real & (req < BATCH) & (position >= 0)
+    seq_len = tl.load(SeqLengths + tl.where(active, req, 0), mask=active, other=0).to(tl.int64)
+    eligible = tl.where(active, tl.minimum(tl.maximum(position + 1, 0) // COMPRESS_RATIO, tl.maximum(seq_len, 0) // COMPRESS_RATIO), 0)
     selected_groups = tl.minimum(eligible, GROUP_BUDGET)
     expanded_count = selected_groups * COMPRESS_RATIO
     block = row // ROW_BLOCK
@@ -513,9 +516,9 @@ def _expand_row_split_groups_kernel(
     )
     lanes = tl.arange(0, COMPRESS_RATIO)[None, :]
     cols = idx[:, None] * COMPRESS_RATIO + lanes
-    expanded = group_ids[:, None] * COMPRESS_RATIO + lanes
+    expanded = tl.where(group_ids[:, None] >= 0, group_ids[:, None] * COMPRESS_RATIO + lanes, -1)
     tail_start = ((position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_length = tl.where(real, tl.maximum(position + 1 - tail_start, 0), 0)
+    tail_length = tl.where(active, tl.maximum(position + 1 - tail_start, 0), 0)
     tail_col = cols - expanded_count
     in_tail = (tail_col >= 0) & (tail_col < tail_length)
     result = tl.where(
@@ -760,6 +763,30 @@ def isoindex_prefill_score_workspace_bytes(
     return min(needed, SM120_PREFILL_SCORE_WORKSPACE_BYTES)
 
 
+def isoindex_group_fused_commit_supported(
+    *,
+    tokens: int,
+    context: int,
+    world_size: int,
+    single_token_per_request: bool,
+    z_param: float = 1.0,
+) -> bool:
+    """Return whether b12x commit_and_select_groups executes in a single slice for this shape."""
+    if tokens <= 0 or tokens > DECODE_MAX_ROWS:
+        return False
+    if single_token_per_request:
+        return True
+    max_groups = (context // COMPRESS_RATIO) // world_size
+    if max_groups <= 0:
+        return False
+    default_budget = DEFAULT_SCORE_WORKSPACE_BYTES if tokens <= 64 else (256 << 20)
+    full_bytes = tokens * max_groups * 16
+    max_cands = max_groups if (full_bytes <= default_budget or float(z_param) > 3.0) else min(max_groups, 32768)
+    bytes_per_row = max_groups * 4 + max_cands * 12
+    rows_fit = max(1, default_budget // bytes_per_row)
+    return tokens <= rows_fit
+
+
 class PreparedShardedQSA:
     """TP-sharded QSA selection (row-split for prefill, group-split for decode/verify)."""
 
@@ -812,13 +839,6 @@ class PreparedShardedQSA:
         self.has_iso_sentinels = self.is_isoindex and ("iso_request_ids" in self.dynamic_fields)
         self.single_token_per_request = bool(single_token_per_request)
         self.native_strided_shard = mode == "group" and self.is_isoindex
-        self.group_fused_commit = (
-            mode == "group"
-            and self.is_isoindex
-            and self.isoindex_position_axes == 1
-            and self.has_iso_sentinels
-            and self.tokens <= DECODE_MAX_ROWS
-        )
         self.selection_only = attention.sparse is not None
         # RoCE collectives must all be captured on one stream, so group-split QSA
         # runs serially on the main stream when gathering over RoCE.
@@ -834,6 +854,19 @@ class PreparedShardedQSA:
         self.page_size = attention.state.main_k_cache.shape[1]
         self.page_groups = self.page_size // COMPRESS_RATIO
         self.context = self.table_width * self.page_size
+        self.group_fused_commit = (
+            mode == "group"
+            and self.is_isoindex
+            and self.isoindex_position_axes == 1
+            and self.has_iso_sentinels
+            and isoindex_group_fused_commit_supported(
+                tokens=self.tokens,
+                context=self.context,
+                world_size=self.world_size,
+                single_token_per_request=self.single_token_per_request,
+                z_param=attention.isoindex_z,
+            )
+        )
         self.rank_tensor = persistent_copy(torch.tensor([rank], dtype=torch.int64, device=self.device))
         self.inactive_raw_slots = persistent_copy(
             torch.full((self.batch,), -1, dtype=torch.int64, device=self.device)
@@ -1712,7 +1745,7 @@ class PreparedShardedQSA:
                 dynamic["sequence_lengths"], selected_positions,
                 gathered_ids.stride(0), selected_positions.stride(0),
             ),
-            WORLD=self.world_size, ROW_BLOCK=ROW_BLOCK,
+            BATCH=self.batch, WORLD=self.world_size, ROW_BLOCK=ROW_BLOCK,
             GROUP_BUDGET=GROUP_BUDGET, COMPRESS_RATIO=COMPRESS_RATIO,
             SELECTION_WIDTH=SELECTION_WIDTH,
             num_warps=8,

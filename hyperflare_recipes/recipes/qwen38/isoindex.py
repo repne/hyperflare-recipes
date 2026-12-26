@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 import importlib.util
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -661,14 +661,14 @@ class IsoIndexQSAState:
     raw_interval_start_positions: torch.Tensor
     lsb_bits: int = 4
 
-    PAGE_FIELD_SPECS: ClassVar[tuple[QSAPageFieldSpec, ...]] = (
+    PAGE_FIELD_SPECS = (
         QSAPageFieldSpec("main_k_cache", "key", "boundary_key", False, 1),
         QSAPageFieldSpec("main_v_cache", "value", "boundary_value", False, 1),
         QSAPageFieldSpec("isoindex_msb", "iso_msb", "boundary_msb", True, 4),
         QSAPageFieldSpec("isoindex_lsb", "iso_lsb", "boundary_lsb", True, 4),
         QSAPageFieldSpec("isoindex_scale", "iso_scale", "boundary_scale", True, 4),
     )
-    PAGE_FIELDS: ClassVar[tuple[str, ...]] = tuple(spec.attr for spec in PAGE_FIELD_SPECS)
+    PAGE_FIELDS = tuple(spec.attr for spec in PAGE_FIELD_SPECS)
 
     @property
     def selector_cache_anchor(self) -> torch.Tensor:

@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
-from typing import ClassVar
 
 import torch
 from b12x.attention import paged_kv_write, qsa
@@ -190,12 +189,12 @@ class QSAState:
     raw_rope_positions: torch.Tensor
     raw_interval_start_positions: torch.Tensor
 
-    PAGE_FIELD_SPECS: ClassVar[tuple[QSAPageFieldSpec, ...]] = (
+    PAGE_FIELD_SPECS = (
         QSAPageFieldSpec("main_k_cache", "key", "boundary_key", False, 1),
         QSAPageFieldSpec("main_v_cache", "value", "boundary_value", False, 1),
         QSAPageFieldSpec("compressed_k_cache", "selector", "boundary_selector", True, 4),
     )
-    PAGE_FIELDS: ClassVar[tuple[str, ...]] = tuple(spec.attr for spec in PAGE_FIELD_SPECS)
+    PAGE_FIELDS = tuple(spec.attr for spec in PAGE_FIELD_SPECS)
 
     @property
     def selector_cache_anchor(self) -> torch.Tensor:
@@ -669,8 +668,17 @@ class PreparedAttention:
                 owners=prime_owners(workspace, storage, binding),
             )
 
-        request_kwargs = {"prepare_call": prepare}
-        if not (self.isoindex_enabled and cache_only):
+        if self.isoindex_enabled and cache_only:
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=f"{name}.isoindex",
+                        prepare_call=prepare,
+                    ),
+                ),
+            )
+        else:
             benchmark_inputs = qsa_fixtures.input_factory(
                 caps,
                 resolve_qsa_binding_kwargs(self.binding_kwargs, self.isoindex_lsb_bits),
@@ -678,20 +686,20 @@ class PreparedAttention:
                 storage=getattr(session, "benchmark_storage", None),
                 session=session,
             )
-            request_kwargs["benchmark_call"] = partial(
-                qsa_fixtures.benchmark_call,
-                inputs=benchmark_inputs,
-                workspace=workspace,
-            )
-        declare(
-            session,
-            (
-                self.plan.request(
-                    name=f"{name}.{'isoindex' if self.isoindex_enabled else 'qsa'}",
-                    **request_kwargs,
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=f"{name}.{'isoindex' if self.isoindex_enabled else 'qsa'}",
+                        prepare_call=prepare,
+                        benchmark_call=partial(
+                            qsa_fixtures.benchmark_call,
+                            inputs=benchmark_inputs,
+                            workspace=workspace,
+                        ),
+                    ),
                 ),
-            ),
-        )
+            )
 
         def refresh():
             self.workspace = planned_scratch(self.plan.scratch_specs(), workspace)

@@ -1948,7 +1948,7 @@ def test_prepare_group_inputs_kernel_bounds_and_sentinels_cuda():
 def test_isoindex_sharded_qsa_parity_unfused_and_multirank_tp2_tp4_cuda(
     tmp_path, monkeypatch, world_size, single_token
 ):
-    """Verify exact TP2/TP4 multi-rank and unfused-vs-fused parity for group-split IsoIndex QSA."""
+    """Verify TP2/TP4 multi-rank, overlap, axes=3, and fused-vs-unfused parity for group-split IsoIndex QSA."""
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
     b12x_isoindex = pytest.importorskip("b12x.attention.isoindex")
     device = torch.device("cuda", 0)
@@ -1959,8 +1959,8 @@ def test_isoindex_sharded_qsa_parity_unfused_and_multirank_tp2_tp4_cuda(
     from types import SimpleNamespace
     from ignition.preparation.scratch import ScratchArena
     from hyperflare_recipes.recipes.qwen38 import qsa_sharded
-    from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention
-    from hyperflare_recipes.recipes.qwen38.isoindex import IsoIndexSidecar
+    from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention, QSAMetadata, QSAScratch
+    from hyperflare_recipes.recipes.qwen38.isoindex import IsoIndexQSAState, IsoIndexSidecar
     from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
 
     torch.manual_seed(9100 + world_size * 10 + int(single_token))
@@ -2000,54 +2000,14 @@ def test_isoindex_sharded_qsa_parity_unfused_and_multirank_tp2_tp4_cuda(
 
     gauges_path = tmp_path / f"iso_parity_w{world_size}_st{int(single_token)}.safetensors"
     b12x_isoindex.save_gauges({3: b12x_isoindex.build_identity_gauge("cpu")}, gauges_path)
-    sidecar = IsoIndexSidecar.load(
-        lsb_bits=4, z_param=1.0, device=device, qsa_layers=(3,), gauges_path=gauges_path
-    )
 
-    # Context >= 4096 (> 1024 groups > 512 budget) ensures genuine Top-512 cross-rank selection & merge.
+    # Context >= 4096 (> 1024 groups > 512 budget) exercises genuine Top-512 cross-rank selection & merge.
     tokens, batch = (4, 4) if single_token else (8, 2)
     pages_per_req = 40  # 40 * 128 = 5120 tokens -> 1280 groups (> 512 budget)
     context = pages_per_req * 128
     total_pages = batch * pages_per_req
 
-    module, weights, source, scratch_ref, state_ref, meta_ref, rotary = (
-        _make_synthetic_qsa_attention_inputs(
-            device,
-            tokens=tokens,
-            batch=batch,
-            context=context,
-            pages=total_pages,
-            slots=batch + 2,
-            lsb_bits=4,
-            position_axes=1,
-            q_heads=8,
-            kv_heads=1,
-            hidden_size=256,
-        )
-    )
-
-    # Populate realistic compressed IsoIndex + main KV caches so Top-512 selection is non-trivial.
-    state_ref.main_k_cache.copy_(
-        (torch.randn(state_ref.main_k_cache.shape, dtype=torch.float32, device=device) * 0.25).to(
-            state_ref.main_k_cache.dtype
-        )
-    )
-    state_ref.main_v_cache.copy_(
-        (torch.randn(state_ref.main_v_cache.shape, dtype=torch.float32, device=device) * 0.25).to(
-            state_ref.main_v_cache.dtype
-        )
-    )
-    state_ref.isoindex_msb.random_(0, 256)
-    state_ref.isoindex_lsb.random_(0, 256)
-    state_ref.isoindex_scale.uniform_(0.2, 1.5)
-    state_ref.raw_k_ring.copy_(torch.randn_like(state_ref.raw_k_ring) * 0.25)
-    state_ref.raw_logical_positions.fill_(-1)
-    state_ref.raw_rope_positions.fill_(-1)
-    state_ref.raw_interval_start_positions.zero_()
-
     def _clone_state(src):
-        from hyperflare_recipes.recipes.qwen38.attention import IsoIndexQSAState
-
         return IsoIndexQSAState(
             main_k_cache=src.main_k_cache.clone(),
             main_v_cache=src.main_v_cache.clone(),
@@ -2058,7 +2018,20 @@ def test_isoindex_sharded_qsa_parity_unfused_and_multirank_tp2_tp4_cuda(
             raw_logical_positions=src.raw_logical_positions.clone(),
             raw_rope_positions=src.raw_rope_positions.clone(),
             raw_interval_start_positions=src.raw_interval_start_positions.clone(),
+            lsb_bits=src.lsb_bits,
         )
+
+    def _assert_state_equal(lhs, rhs):
+        for field_name in (
+            "isoindex_msb",
+            "isoindex_lsb",
+            "isoindex_scale",
+            "raw_k_ring",
+            "raw_logical_positions",
+            "raw_rope_positions",
+            "raw_interval_start_positions",
+        ):
+            assert torch.equal(getattr(lhs, field_name), getattr(rhs, field_name)), f"{field_name} mismatch"
 
     def _populate_metadata(md):
         md.main_block_table.fill_(-1)
@@ -2107,137 +2080,709 @@ def test_isoindex_sharded_qsa_parity_unfused_and_multirank_tp2_tp4_cuda(
             md.iso_sequence_lengths.copy_(torch.tensor([p0_base + 4, p1_base + 2, 0], dtype=torch.int32, device=device))
             md.iso_raw_state_slot_ids.copy_(torch.tensor([1, 2, -1], dtype=torch.int64, device=device))
         md.rope_positions.fill_(-1)
-        md.rope_positions[:live_count].copy_(md.query_positions[:live_count, None].expand(live_count, 3))
+        for i in range(live_count):
+            p = int(md.query_positions[i].item())
+            md.rope_positions[i].copy_(torch.tensor([p, (p // 2) % context, (p // 3) % context], dtype=torch.int64, device=device))
         md.is_prefilling.zero_()
         return live_count
 
-    live_count = _populate_metadata(meta_ref)
-    source.normal_(0.0, 0.3)
+    orig_iso_run = b12x_isoindex.run
+    orig_sharded_attn = b12x_isoindex.run_sharded_attention
 
-    from hyperflare_recipes.recipes.qwen38.attention import QSAMetadata, QSAScratch
-
-    def _run_unsharded_ref():
-        st_clone = _clone_state(state_ref)
-        md_clone = QSAMetadata.allocate(
-            tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True
+    def _run_suite(*, position_axes: int, z_param: float, check_unfused_and_overlap: bool):
+        sidecar = IsoIndexSidecar.load(
+            lsb_bits=4, z_param=z_param, device=device, qsa_layers=(3,), gauges_path=gauges_path
         )
-        sc_clone = QSAScratch.allocate(tokens, device, q_heads=8, kv_heads=1, hidden_size=256)
-        arena = ScratchArena(device, overlap=False)
+        module, weights, source, _, state_ref, meta_ref, rotary = (
+            _make_synthetic_qsa_attention_inputs(
+                device,
+                tokens=tokens,
+                batch=batch,
+                context=context,
+                pages=total_pages,
+                slots=batch + 2,
+                lsb_bits=4,
+                position_axes=position_axes,
+                q_heads=8,
+                kv_heads=1,
+                hidden_size=256,
+            )
+        )
+        state_ref.main_k_cache.copy_(
+            (torch.randn(state_ref.main_k_cache.shape, dtype=torch.float32, device=device) * 0.25).to(
+                state_ref.main_k_cache.dtype
+            )
+        )
+        state_ref.main_v_cache.copy_(
+            (torch.randn(state_ref.main_v_cache.shape, dtype=torch.float32, device=device) * 0.25).to(
+                state_ref.main_v_cache.dtype
+            )
+        )
+        state_ref.isoindex_msb.random_(0, 256)
+        state_ref.isoindex_lsb.random_(0, 256)
+        state_ref.isoindex_scale.uniform_(0.2, 1.5)
+        state_ref.raw_k_ring.copy_(torch.randn_like(state_ref.raw_k_ring) * 0.25)
+        state_ref.raw_logical_positions.fill_(-1)
+        state_ref.raw_rope_positions.fill_(-1)
+        state_ref.raw_interval_start_positions.zero_()
+        live_count = _populate_metadata(meta_ref)
+        source.normal_(0.0, 0.3)
+
+        def _run_unsharded_ref():
+            st_clone = _clone_state(state_ref)
+            md_clone = QSAMetadata.allocate(
+                tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True
+            )
+            sc_clone = QSAScratch.allocate(tokens, device, q_heads=8, kv_heads=1, hidden_size=256)
+            arena = ScratchArena(device, overlap=False)
+            captured_sel: list[torch.Tensor] = []
+
+            def _spy_run(binding, **kw):
+                res = orig_iso_run(binding, **kw)
+                if not kw.get("cache_only", False):
+                    captured_sel.append(binding.selected_positions.clone())
+                return res
+
+            session = preparation_session(
+                device=device,
+                checkpoint=f"iso_ref_w{world_size}_st{int(single_token)}_ax{position_axes}_z{int(z_param)}",
+                compile_workers=1,
+                autotune_effort="off",
+            )
+            session.__enter__()
+            try:
+                attn = PreparedAttention(
+                    module, weights, source, sc_clone, st_clone, md_clone, rotary,
+                    session=session, name="ref_unsharded",
+                    workspace=arena, projection_workspace=arena, max_cache_pages=total_pages,
+                    isoindex_gauge=sidecar.layers[3], isoindex_tables=sidecar.tables, isoindex_z=z_param,
+                    single_token_per_request=single_token,
+                ).functional(session=session)
+                session.register_scratch(arena)
+                session.tune(show_progress=False)
+                _populate_metadata(md_clone)
+                with monkeypatch.context() as mp:
+                    mp.setattr(b12x_isoindex, "run", _spy_run)
+                    out = attn(source, md_clone).clone()
+                    torch.cuda.synchronize(device)
+                assert len(captured_sel) == 1
+                return out, captured_sel[0], st_clone
+            finally:
+                session.close()
+
+        def _run_multirank_sharded(*, fused: bool, overlap: bool):
+            sends = []
+            attns = []
+            sessions = []
+            states = []
+            metas = []
+            captured_sel: list[torch.Tensor] = []
+
+            def _spy_sharded(binding, **kw):
+                captured_sel.append(binding.selected_positions.clone())
+                return orig_sharded_attn(binding, **kw)
+
+            try:
+                for rank in range(world_size):
+                    st_r = _clone_state(state_ref)
+                    md_r = QSAMetadata.allocate(
+                        tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True
+                    )
+                    sc_r = QSAScratch.allocate(tokens, device, q_heads=8, kv_heads=1, hidden_size=256)
+                    arena = ScratchArena(device, overlap=overlap)
+                    sess = preparation_session(
+                        device=device,
+                        checkpoint=f"iso_shd_w{world_size}_r{rank}_f{int(fused)}_ov{int(overlap)}_ax{position_axes}_st{int(single_token)}_z{int(z_param)}",
+                        compile_workers=1,
+                        autotune_effort="off",
+                    )
+                    sess.__enter__()
+                    sessions.append(sess)
+                    attn = PreparedAttention(
+                        module, weights, source, sc_r, st_r, md_r, rotary,
+                        session=sess, name=f"shd_r{rank}",
+                        workspace=arena, projection_workspace=arena, max_cache_pages=total_pages,
+                        shard=SimpleNamespace(rank=rank, world_size=world_size),
+                        qsa_gather_runtime=SimpleNamespace(),
+                        qsa_shard_mode="group",
+                        isoindex_gauge=sidecar.layers[3], isoindex_tables=sidecar.tables, isoindex_z=z_param,
+                        single_token_per_request=single_token,
+                    )
+                    if position_axes == 3:
+                        assert attn.sharded.group_fused_commit is False
+                    elif not fused:
+                        attn.sharded.group_fused_commit = False
+                    attn.functional(session=sess)
+                    sess.register_scratch(arena)
+                    sess.tune(show_progress=False)
+                    _populate_metadata(md_r)
+                    attns.append(attn)
+                    states.append(st_r)
+                    metas.append(md_r)
+
+                gathered_holder["buf"] = None
+                for rank in range(world_size):
+                    attns[rank](source, metas[rank])
+                    torch.cuda.synchronize(device)
+                    assert attns[rank].sharded.gather.last_send is not None
+                    sends.append(attns[rank].sharded.gather.last_send.clone())
+
+                st0 = states[0]
+                for field_name in (
+                    "main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale",
+                    "raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions",
+                ):
+                    getattr(st0, field_name).copy_(getattr(state_ref, field_name))
+                _populate_metadata(metas[0])
+                gathered_holder["buf"] = torch.cat(sends, dim=1)
+                with monkeypatch.context() as mp:
+                    mp.setattr(b12x_isoindex, "run_sharded_attention", _spy_sharded)
+                    out0 = attns[0](source, metas[0]).clone()
+                    torch.cuda.synchronize(device)
+                assert len(captured_sel) == 1
+                return out0, captured_sel[0], st0
+            finally:
+                gathered_holder["buf"] = None
+                for sess in sessions:
+                    sess.close()
+
+        out_ref, sel_ref, st_ref = _run_unsharded_ref()
+        # Non-vacuous check: live row 0 must hold a full 2048+ token selection, inactive rows all -1.
+        assert int((sel_ref[0] >= 0).sum().item()) >= 2048
+        assert (sel_ref[live_count:] == -1).all()
+
+        out_primary, sel_primary, st_primary = _run_multirank_sharded(
+            fused=(position_axes == 1), overlap=False
+        )
+        assert int((sel_primary[0] >= 0).sum().item()) >= 2048
+        assert (sel_primary[live_count:] == -1).all()
+
+        if check_unfused_and_overlap:
+            out_unfused, sel_unfused, st_unfused = _run_multirank_sharded(fused=False, overlap=False)
+            out_overlap, sel_overlap, st_overlap = _run_multirank_sharded(fused=True, overlap=True)
+            for label, o_alt, s_alt, st_alt in (
+                ("unfused", out_unfused, sel_unfused, st_unfused),
+                ("overlap", out_overlap, sel_overlap, st_overlap),
+            ):
+                assert torch.equal(sel_primary, s_alt), f"fused vs {label} selected_positions mismatch"
+                assert torch.equal(out_primary[:live_count], o_alt[:live_count]), f"fused vs {label} output mismatch"
+                _assert_state_equal(st_primary, st_alt)
+
+        _assert_state_equal(st_primary, st_ref)
+        if z_param >= 50.0:
+            # Exact 6-bit scoring (no Pass-1 Certain shortcut) produces identical selected sets.
+            for row in range(tokens):
+                ref_set = set(sel_ref[row][sel_ref[row] >= 0].tolist())
+                shd_set = set(sel_primary[row][sel_primary[row] >= 0].tolist())
+                assert shd_set == ref_set, f"TP{world_size} axes={position_axes} row {row} selection set mismatch"
+        torch.testing.assert_close(out_primary[:live_count], out_ref[:live_count], atol=2e-2, rtol=2e-2)
+
+    # 1. Standard z=1.0: exact bitwise parity across fused, unfused, and stream-overlapped sharded paths.
+    _run_suite(position_axes=1, z_param=1.0, check_unfused_and_overlap=True)
+    # 2. Exact 6-bit scoring (z=100.0): exact multi-rank selection-set parity for both 1-axis and 3-axis MRoPE.
+    _run_suite(position_axes=1, z_param=100.0, check_unfused_and_overlap=False)
+    _run_suite(position_axes=3, z_param=100.0, check_unfused_and_overlap=False)
+
+
+@CUDA
+@pytest.mark.parametrize("weight_mix", ["mxfp8+bf16", "mxfp8+mxfp8"])
+@pytest.mark.parametrize("single_token", [True, False])
+@pytest.mark.parametrize("position_axes", [1, 3])
+@torch.no_grad()
+def test_isoindex_async_overlap_parity_and_compile_cuda(
+    tmp_path, weight_mix, single_token, position_axes
+):
+    """AsyncIsoIndexAttention matches serial PreparedAttention eagerly and under torch.compile."""
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    b12x_isoindex = pytest.importorskip("b12x.attention.isoindex")
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if not b12x_isoindex.is_supported(device):
+        pytest.skip("IsoIndex requires SM120/SM121")
+
+    from b12x.gemm.blockscaled import pack_weight
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention, QSAMetadata, QSAScratch
+    from hyperflare_recipes.recipes.qwen38.isoindex import IsoIndexQSAState, IsoIndexSidecar
+    from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
+
+    torch.manual_seed(9500 + int(single_token) * 10 + position_axes)
+    gauges_path = tmp_path / f"iso_async_{weight_mix}_{int(single_token)}_{position_axes}.safetensors"
+    b12x_isoindex.save_gauges({3: b12x_isoindex.build_identity_gauge("cpu")}, gauges_path)
+    sidecar = IsoIndexSidecar.load(
+        lsb_bits=4, z_param=1.0, device=device, qsa_layers=(3,), gauges_path=gauges_path
+    )
+
+    tokens, batch, context = (2, 2, 4096) if single_token else (6, 2, 4096)
+    draft_tokens = 0 if single_token else 2
+    pages = context // 128
+    q_heads, kv_heads, hidden = 8, 2, 256
+
+    module, bf16_weights, source, _, base_state, _, rotary = _make_synthetic_qsa_attention_inputs(
+        device,
+        tokens=tokens,
+        batch=batch,
+        context=context,
+        pages=pages,
+        slots=batch + 2,
+        lsb_bits=4,
+        position_axes=position_axes,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        hidden_size=hidden,
+    )
+    if draft_tokens:
+        base_state = IsoIndexQSAState.allocate(
+            pages=pages,
+            slots=batch + 2,
+            device=device,
+            lsb_bits=4,
+            page_size=128,
+            position_axes=position_axes,
+            draft_tokens=draft_tokens,
+            kv_heads=kv_heads,
+        )
+    base_state.main_k_cache.copy_(
+        (torch.randn(base_state.main_k_cache.shape, device=device) * 0.15).to(torch.float8_e4m3fn)
+    )
+    base_state.main_v_cache.copy_(
+        (torch.randn(base_state.main_v_cache.shape, device=device) * 0.15).to(torch.float8_e4m3fn)
+    )
+    base_state.isoindex_msb.random_(0, 256)
+    base_state.isoindex_lsb.random_(0, 256)
+    base_state.isoindex_scale.uniform_(0.5, 1.5)
+    base_state.raw_k_ring.normal_(0.0, 0.1)
+    base_state.raw_logical_positions[1, :3].copy_(torch.tensor([1500, 1501, 1502], device=device))
+    base_state.raw_rope_positions[1, :3].fill_(1500)
+    base_state.raw_interval_start_positions[1] = 1500
+    base_state.raw_interval_start_positions[2] = 1596
+
+    def _pack_mxfp8(tensor: torch.Tensor):
+        m, k = tensor.shape
+        vals = tensor.float().clamp(-2.0, 2.0).to(torch.float8_e4m3fn).contiguous()
+        scales = torch.full((m, k // 32), 127, dtype=torch.uint8, device=device)
+        return pack_weight(vals, scales, recipe="mxfp8")
+
+    weights = {
+        "qkv_proj": _pack_mxfp8(bf16_weights["qkv_proj"]),
+        "indexer.index_qk_proj": (
+            _pack_mxfp8(bf16_weights["indexer.index_qk_proj"])
+            if weight_mix == "mxfp8+mxfp8"
+            else bf16_weights["indexer.index_qk_proj"]
+        ),
+        "o_proj": bf16_weights["o_proj"],
+    }
+
+    def _clone_state(src):
+        return IsoIndexQSAState(
+            main_k_cache=src.main_k_cache.clone(),
+            main_v_cache=src.main_v_cache.clone(),
+            isoindex_msb=src.isoindex_msb.clone(),
+            isoindex_lsb=src.isoindex_lsb.clone(),
+            isoindex_scale=src.isoindex_scale.clone(),
+            raw_k_ring=src.raw_k_ring.clone(),
+            raw_logical_positions=src.raw_logical_positions.clone(),
+            raw_rope_positions=src.raw_rope_positions.clone(),
+            raw_interval_start_positions=src.raw_interval_start_positions.clone(),
+            lsb_bits=src.lsb_bits,
+        )
+
+    def _fill_meta(md):
+        md.main_block_table[0, : pages // 2].copy_(torch.arange(0, pages // 2, dtype=torch.int32, device=device))
+        md.compressed_block_table[0, : pages // 2].copy_(torch.arange(0, pages // 2, dtype=torch.int32, device=device))
+        md.main_block_table[1, : pages // 2].copy_(torch.arange(pages // 2, pages, dtype=torch.int32, device=device))
+        md.compressed_block_table[1, : pages // 2].copy_(torch.arange(pages // 2, pages, dtype=torch.int32, device=device))
+        md.raw_state_slot_ids.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        md.iso_raw_state_slot_ids.copy_(torch.tensor([1, 2, -1], dtype=torch.int64, device=device))
+        if single_token:
+            md.request_ids.copy_(torch.tensor([0, 1], dtype=torch.int64, device=device))
+            md.query_positions.copy_(torch.tensor([1503, 1601], dtype=torch.int64, device=device))
+            md.rope_positions[0].copy_(torch.tensor([1503, 10, 20], device=device))
+            md.rope_positions[1].copy_(torch.tensor([1601, 30, 40], device=device))
+            md.sequence_lengths.copy_(torch.tensor([1504, 1602], dtype=torch.int32, device=device))
+            md.query_start_loc.copy_(torch.tensor([0, 1, 2], dtype=torch.int32, device=device))
+            md.slot_mapping.copy_(torch.tensor([1503, (pages // 2) * 128 + 1601 - 1536], dtype=torch.int64, device=device))
+            md.iso_request_ids.copy_(torch.tensor([0, 1], dtype=torch.int64, device=device))
+            md.iso_query_positions.copy_(torch.tensor([1503, 1601], dtype=torch.int64, device=device))
+            md.iso_sequence_lengths.copy_(torch.tensor([1504, 1602, 0], dtype=torch.int32, device=device))
+        else:
+            md.request_ids.copy_(torch.tensor([0, 0, 0, 1, 1, -1], dtype=torch.int64, device=device))
+            md.query_positions.copy_(torch.tensor([1501, 1502, 1503, 1599, 1600, -1], dtype=torch.int64, device=device))
+            for i, p in enumerate([1501, 1502, 1503, 1599, 1600, -1]):
+                if p >= 0:
+                    md.rope_positions[i].copy_(torch.tensor([p, i + 1, i + 5], device=device))
+                else:
+                    md.rope_positions[i].fill_(-1)
+            md.sequence_lengths.copy_(torch.tensor([1504, 1601], dtype=torch.int32, device=device))
+            md.query_start_loc.copy_(torch.tensor([0, 3, 5], dtype=torch.int32, device=device))
+            md.slot_mapping.copy_(
+                torch.tensor([1501, 1502, 1503, (pages // 2) * 128 + 63, (pages // 2) * 128 + 64, -1], dtype=torch.int64, device=device)
+            )
+            md.iso_request_ids.copy_(torch.tensor([0, 0, 0, 1, 1, 2], dtype=torch.int64, device=device))
+            md.iso_query_positions.copy_(torch.tensor([1501, 1502, 1503, 1599, 1600, 0], dtype=torch.int64, device=device))
+            md.iso_sequence_lengths.copy_(torch.tensor([1504, 1601, 0], dtype=torch.int32, device=device))
+        md.is_prefilling.zero_()
+
+    outs = {}
+    states = {}
+    for overlap in (False, True):
+        st = _clone_state(base_state)
+        md = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True)
+        sc = QSAScratch.allocate(tokens, device, q_heads=q_heads, kv_heads=kv_heads, hidden_size=hidden)
+        arena = ScratchArena(device, overlap=overlap)
         session = preparation_session(
             device=device,
-            checkpoint=f"iso_ref_w{world_size}_st{int(single_token)}",
+            checkpoint=f"iso_async_{weight_mix}_{int(single_token)}_{position_axes}_{int(overlap)}",
             compile_workers=1,
             autotune_effort="off",
         )
         session.__enter__()
         try:
             attn = PreparedAttention(
-                module, weights, source, sc_clone, st_clone, md_clone, rotary,
-                session=session, name="ref_unsharded",
-                workspace=arena, projection_workspace=arena, max_cache_pages=total_pages,
+                module, weights, source, sc, st, md, rotary,
+                workspace=arena, projection_workspace=arena,
+                session=session, name=f"async_ov{int(overlap)}",
+                draft_tokens=draft_tokens,
                 isoindex_gauge=sidecar.layers[3], isoindex_tables=sidecar.tables, isoindex_z=1.0,
                 single_token_per_request=single_token,
             ).functional(session=session)
             session.register_scratch(arena)
             session.tune(show_progress=False)
-            _populate_metadata(md_clone)
-            out = attn(source, md_clone).clone()
+            if overlap:
+                assert attn.async_isoindex is not None
+                assert (attn.parallel_projections is not None) == (weight_mix == "mxfp8+mxfp8")
+            else:
+                assert attn.async_isoindex is None
+            _fill_meta(md)
+            out = attn(source, md).clone()
             torch.cuda.synchronize(device)
-            return out, sc_clone.selected_positions[:live_count].clone(), st_clone
+            outs[overlap] = out
+            states[overlap] = _clone_state(st)
+            if overlap:
+                for field_name in (
+                    "main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale",
+                    "raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions",
+                ):
+                    getattr(st, field_name).copy_(getattr(base_state, field_name))
+                compiled = torch.compile(lambda x: attn(x, md), fullgraph=True)
+                out_compiled = compiled(source).clone()
+                torch.cuda.synchronize(device)
+                assert torch.equal(out_compiled, outs[False])
+                assert torch.equal(st.isoindex_msb, states[False].isoindex_msb)
+                assert torch.equal(st.raw_k_ring, states[False].raw_k_ring)
         finally:
             session.close()
 
-    def _run_multirank_sharded(*, fused: bool):
-        # Pass 1: run each rank's selection against an identical pre-step state clone to collect its real send payload.
-        sends = []
-        attns = []
-        sessions = []
-        states = []
-        metas = []
-        scratches = []
-        try:
-            for rank in range(world_size):
-                st_r = _clone_state(state_ref)
-                md_r = QSAMetadata.allocate(
-                    tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True
-                )
-                sc_r = QSAScratch.allocate(tokens, device, q_heads=8, kv_heads=1, hidden_size=256)
-                arena = ScratchArena(device, overlap=False)
-                sess = preparation_session(
-                    device=device,
-                    checkpoint=f"iso_shd_w{world_size}_r{rank}_f{int(fused)}_st{int(single_token)}",
-                    compile_workers=1,
-                    autotune_effort="off",
-                )
-                sess.__enter__()
-                sessions.append(sess)
-                attn = PreparedAttention(
-                    module, weights, source, sc_r, st_r, md_r, rotary,
-                    session=sess, name=f"shd_r{rank}",
-                    workspace=arena, projection_workspace=arena, max_cache_pages=total_pages,
-                    shard=SimpleNamespace(rank=rank, world_size=world_size),
-                    qsa_gather_runtime=SimpleNamespace(),
-                    qsa_shard_mode="group",
-                    isoindex_gauge=sidecar.layers[3], isoindex_tables=sidecar.tables, isoindex_z=1.0,
-                    single_token_per_request=single_token,
-                )
-                if not fused:
-                    attn.sharded.group_fused_commit = False
-                attn.functional(session=sess)
-                sess.register_scratch(arena)
-                sess.tune(show_progress=False)
-                _populate_metadata(md_r)
-                attns.append(attn)
-                states.append(st_r)
-                metas.append(md_r)
-                scratches.append(sc_r)
+    assert torch.equal(outs[True], outs[False])
+    for field_name in (
+        "main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale",
+        "raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions",
+    ):
+        assert torch.equal(getattr(states[True], field_name), getattr(states[False], field_name))
 
-            # Collect true per-rank send payloads by executing each rank independently on clean pre-step state.
-            gathered_holder["buf"] = None
-            for rank in range(world_size):
-                attns[rank](source, metas[rank])
-                torch.cuda.synchronize(device)
-                assert attns[rank].sharded.gather.last_send is not None
-                sends.append(attns[rank].sharded.gather.last_send.clone())
 
-            # Pass 2: reset rank 0 state to exact pre-step clone and replay with real cross-rank gathered tensor.
-            st0 = states[0]
-            st0.main_k_cache.copy_(state_ref.main_k_cache)
-            st0.main_v_cache.copy_(state_ref.main_v_cache)
-            st0.isoindex_msb.copy_(state_ref.isoindex_msb)
-            st0.isoindex_lsb.copy_(state_ref.isoindex_lsb)
-            st0.isoindex_scale.copy_(state_ref.isoindex_scale)
-            st0.raw_k_ring.copy_(state_ref.raw_k_ring)
-            st0.raw_logical_positions.copy_(state_ref.raw_logical_positions)
-            st0.raw_rope_positions.copy_(state_ref.raw_rope_positions)
-            st0.raw_interval_start_positions.copy_(state_ref.raw_interval_start_positions)
-            _populate_metadata(metas[0])
-            gathered_holder["buf"] = torch.cat(sends, dim=1)
-            out0 = attns[0](source, metas[0]).clone()
+@CUDA
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("position_axes", [1, 3])
+@torch.no_grad()
+def test_isoindex_sharded_qsa_row_mode_multirank_parity_cuda(
+    tmp_path, monkeypatch, world_size, position_axes
+):
+    """Row-split IsoIndex TP2/TP4 matches unsharded TP1 selection sets, state, and output."""
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    b12x_isoindex = pytest.importorskip("b12x.attention.isoindex")
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if not b12x_isoindex.is_supported(device):
+        pytest.skip("IsoIndex requires SM120/SM121")
+
+    from types import SimpleNamespace
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.recipes.qwen38 import qsa_sharded
+    from hyperflare_recipes.recipes.qwen38.attention import PreparedAttention, QSAMetadata, QSAScratch
+    from hyperflare_recipes.recipes.qwen38.isoindex import IsoIndexQSAState, IsoIndexSidecar
+    from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
+
+    torch.manual_seed(9700 + world_size * 10 + position_axes)
+    gathered_holder: dict[str, torch.Tensor | None] = {"buf": None}
+
+    class _ReplayAllGather:
+        def __init__(self, send_ex, gathered_ex, **_kw):
+            self.last_send: torch.Tensor | None = None
+
+        def functional(self, *, session):
+            del session
+            return self
+
+        def __call__(self, send, *, dependencies=()):
+            del dependencies
+            self.last_send = send.clone()
+            buf = gathered_holder["buf"]
+            return torch.cat([send] * world_size, dim=1) if buf is None else buf
+
+    monkeypatch.setattr(qsa_sharded, "PreparedAllGather", _ReplayAllGather)
+
+    gauges_path = tmp_path / f"iso_row_parity_w{world_size}_ax{position_axes}.safetensors"
+    b12x_isoindex.save_gauges({3: b12x_isoindex.build_identity_gauge("cpu")}, gauges_path)
+    sidecar = IsoIndexSidecar.load(
+        lsb_bits=4, z_param=1.0, device=device, qsa_layers=(3,), gauges_path=gauges_path
+    )
+
+    tokens, batch, context = 512, 1, 4096
+    pages = context // 128
+    live, start_pos = 380, 2400
+    module, weights, source, _, state_ref, _, rotary = _make_synthetic_qsa_attention_inputs(
+        device,
+        tokens=tokens,
+        batch=batch,
+        context=context,
+        pages=pages,
+        slots=batch + 2,
+        lsb_bits=4,
+        position_axes=position_axes,
+        q_heads=8,
+        kv_heads=1,
+        hidden_size=256,
+    )
+    state_ref.main_k_cache.copy_(
+        (torch.randn(state_ref.main_k_cache.shape, device=device) * 0.2).to(torch.float8_e4m3fn)
+    )
+    state_ref.main_v_cache.copy_(
+        (torch.randn(state_ref.main_v_cache.shape, device=device) * 0.2).to(torch.float8_e4m3fn)
+    )
+    state_ref.isoindex_msb.random_(0, 256)
+    state_ref.isoindex_lsb.random_(0, 256)
+    state_ref.isoindex_scale.uniform_(0.5, 2.0)
+    source.normal_(0.0, 0.3)
+
+    def _clone_state(src):
+        return IsoIndexQSAState(
+            main_k_cache=src.main_k_cache.clone(),
+            main_v_cache=src.main_v_cache.clone(),
+            isoindex_msb=src.isoindex_msb.clone(),
+            isoindex_lsb=src.isoindex_lsb.clone(),
+            isoindex_scale=src.isoindex_scale.clone(),
+            raw_k_ring=src.raw_k_ring.clone(),
+            raw_logical_positions=src.raw_logical_positions.clone(),
+            raw_rope_positions=src.raw_rope_positions.clone(),
+            raw_interval_start_positions=src.raw_interval_start_positions.clone(),
+            lsb_bits=src.lsb_bits,
+        )
+
+    def _fill_meta(md):
+        md.main_block_table[0, :pages].copy_(torch.arange(pages, dtype=torch.int32, device=device))
+        md.compressed_block_table[0, :pages].copy_(torch.arange(pages, dtype=torch.int32, device=device))
+        md.raw_state_slot_ids.fill_(1)
+        md.iso_raw_state_slot_ids.copy_(torch.tensor([1, -1], dtype=torch.int64, device=device))
+        pos = torch.arange(start_pos, start_pos + live, dtype=torch.int64, device=device)
+        md.request_ids[:live].fill_(0)
+        md.request_ids[live:].fill_(-1)
+        md.query_positions[:live].copy_(pos)
+        md.query_positions[live:].fill_(-1)
+        md.rope_positions[:live, 0].copy_(pos)
+        md.rope_positions[:live, 1].copy_(pos // 2)
+        md.rope_positions[:live, 2].copy_(pos // 3)
+        md.rope_positions[live:].fill_(-1)
+        md.sequence_lengths.fill_(start_pos + live)
+        md.query_start_loc.copy_(torch.tensor([0, live], dtype=torch.int32, device=device))
+        md.is_prefilling.fill_(True)
+        md.slot_mapping[:live].copy_(pos)
+        md.slot_mapping[live:].fill_(-1)
+        md.iso_request_ids[:live].fill_(0)
+        md.iso_request_ids[live:].fill_(1)
+        md.iso_query_positions[:live].copy_(pos)
+        md.iso_query_positions[live:].fill_(0)
+        md.iso_sequence_lengths.copy_(torch.tensor([start_pos + live, 0], dtype=torch.int32, device=device))
+
+    orig_iso_run = b12x_isoindex.run
+    orig_sharded_attn = b12x_isoindex.run_sharded_attention
+    ref_sel_box: list[torch.Tensor] = []
+
+    def _spy_run(binding, **kw):
+        res = orig_iso_run(binding, **kw)
+        if not kw.get("cache_only", False):
+            ref_sel_box.append(binding.selected_positions.clone())
+        return res
+
+    ref_state = _clone_state(state_ref)
+    ref_md = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True)
+    ref_sc = QSAScratch.allocate(tokens, device, q_heads=8, kv_heads=1, hidden_size=256)
+    ref_arena = ScratchArena(device, overlap=False)
+    ref_sess = preparation_session(
+        device=device, checkpoint=f"iso_row_ref_w{world_size}_ax{position_axes}", compile_workers=1, autotune_effort="off"
+    )
+    ref_sess.__enter__()
+    try:
+        ref_attn = PreparedAttention(
+            module, weights, source, ref_sc, ref_state, ref_md, rotary,
+            workspace=ref_arena, projection_workspace=ref_arena,
+            session=ref_sess, name="ref_row",
+            isoindex_gauge=sidecar.layers[3], isoindex_tables=sidecar.tables, isoindex_z=1.0,
+        ).functional(session=ref_sess)
+        ref_sess.register_scratch(ref_arena)
+        ref_sess.tune(show_progress=False)
+        _fill_meta(ref_md)
+        with monkeypatch.context() as mp:
+            mp.setattr(b12x_isoindex, "run", _spy_run)
+            ref_out = ref_attn(source, ref_md).clone()
             torch.cuda.synchronize(device)
-            return out0, scratches[0].selected_positions[:live_count].clone(), st0
-        finally:
-            gathered_holder["buf"] = None
-            for sess in sessions:
-                sess.close()
+    finally:
+        ref_sess.close()
 
-    out_ref, sel_ref, st_ref = _run_unsharded_ref()
-    out_fused, sel_fused, st_fused = _run_multirank_sharded(fused=True)
-    out_unfused, sel_unfused, st_unfused = _run_multirank_sharded(fused=False)
+    ref_sel = ref_sel_box[0]
+    assert int((ref_sel[0] >= 0).sum().item()) >= 2048
+    assert (ref_sel[live:] == -1).all()
 
-    # 1. Exact bit-for-bit parity between fused and unfused sharded paths.
-    assert torch.equal(sel_fused, sel_unfused), "fused vs unfused selected_positions mismatch"
-    assert torch.equal(out_fused[:live_count], out_unfused[:live_count]), "fused vs unfused output mismatch"
-    assert torch.equal(st_fused.isoindex_msb, st_unfused.isoindex_msb)
-    assert torch.equal(st_fused.isoindex_lsb, st_unfused.isoindex_lsb)
-    assert torch.equal(st_fused.isoindex_scale, st_unfused.isoindex_scale)
+    shd_sel_box: list[torch.Tensor] = []
 
-    # 2. Multi-rank sharded TP2/TP4 vs unsharded TP1 single-GPU reference parity.
-    for row in range(live_count):
-        ref_set = set(sel_ref[row].tolist())
-        shd_set = set(sel_fused[row].tolist())
-        assert shd_set == ref_set, f"TP{world_size} selected_positions set mismatch on row {row}"
-    torch.testing.assert_close(out_fused[:live_count], out_ref[:live_count], atol=2e-2, rtol=2e-2)
-    assert torch.equal(st_fused.isoindex_msb, st_ref.isoindex_msb)
-    assert torch.equal(st_fused.isoindex_lsb, st_ref.isoindex_lsb)
-    assert torch.equal(st_fused.isoindex_scale, st_ref.isoindex_scale)
+    def _spy_sharded(binding, **kw):
+        shd_sel_box.append(binding.selected_positions.clone())
+        return orig_sharded_attn(binding, **kw)
+
+    sessions, attns, states, metas, sends = [], [], [], [], []
+    try:
+        for rank in range(world_size):
+            st_r = _clone_state(state_ref)
+            md_r = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device=device, page_size=128, isoindex=True)
+            sc_r = QSAScratch.allocate(tokens, device, q_heads=8, kv_heads=1, hidden_size=256)
+            arena = ScratchArena(device, overlap=False)
+            sess = preparation_session(
+                device=device,
+                checkpoint=f"iso_row_shd_w{world_size}_ax{position_axes}_r{rank}",
+                compile_workers=1,
+                autotune_effort="off",
+            )
+            sess.__enter__()
+            sessions.append(sess)
+            attn = PreparedAttention(
+                module, weights, source, sc_r, st_r, md_r, rotary,
+                workspace=arena, projection_workspace=arena,
+                session=sess, name=f"shd_row_r{rank}",
+                shard=SimpleNamespace(rank=rank, world_size=world_size),
+                qsa_gather_runtime=SimpleNamespace(),
+                qsa_shard_mode="row",
+                isoindex_gauge=sidecar.layers[3], isoindex_tables=sidecar.tables, isoindex_z=1.0,
+            ).functional(session=sess)
+            sess.register_scratch(arena)
+            sess.tune(show_progress=False)
+            _fill_meta(md_r)
+            attns.append(attn)
+            states.append(st_r)
+            metas.append(md_r)
+
+        gathered_holder["buf"] = None
+        for rank in range(world_size):
+            attns[rank](source, metas[rank])
+            torch.cuda.synchronize(device)
+            sends.append(attns[rank].sharded.gather.last_send.clone())
+
+        for field_name in (
+            "main_k_cache", "main_v_cache", "isoindex_msb", "isoindex_lsb", "isoindex_scale",
+            "raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions",
+        ):
+            getattr(states[0], field_name).copy_(getattr(state_ref, field_name))
+        _fill_meta(metas[0])
+        gathered_holder["buf"] = torch.cat(sends, dim=1)
+        with monkeypatch.context() as mp:
+            mp.setattr(b12x_isoindex, "run_sharded_attention", _spy_sharded)
+            shd_out = attns[0](source, metas[0]).clone()
+            torch.cuda.synchronize(device)
+
+        shd_sel = shd_sel_box[0]
+        for row in range(tokens):
+            assert set(shd_sel[row][shd_sel[row] >= 0].tolist()) == set(
+                ref_sel[row][ref_sel[row] >= 0].tolist()
+            ), f"row {row} selection set mismatch"
+        assert (shd_sel[live:] == -1).all()
+        torch.testing.assert_close(shd_out[:live], ref_out[:live], atol=2e-3, rtol=2e-3)
+        assert (shd_out[live:] == 0).all()
+        for field_name in (
+            "isoindex_msb", "isoindex_lsb", "isoindex_scale",
+            "raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions",
+        ):
+            assert torch.equal(getattr(states[0], field_name), getattr(ref_state, field_name))
+    finally:
+        gathered_holder["buf"] = None
+        for sess in sessions:
+            sess.close()
+
+
+@CUDA
+@torch.no_grad()
+def test_isoindex_sharded_expand_kernels_bounds_and_sentinels_cuda():
+    """Sharded IsoIndex expand kernels emit -1 for OOB requests, negative positions, and -1 group IDs."""
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    import triton
+    from hyperflare_recipes.recipes.qwen38 import qsa_sharded
+
+    batch = 2
+    rows = 4
+    topk = qsa_sharded.GROUP_BUDGET
+    width = qsa_sharded.SELECTION_WIDTH
+    # Row 0: OOB req >= BATCH with positive pos=10 (must be all -1, zero tail leakage).
+    # Row 1: valid req=0 with negative pos=-2 (must be all -1, zero negative tail leakage).
+    # Row 2: inactive req=-1 with positive pos=15 (must be all -1).
+    # Row 3: active req=0 with pos=14 (3 full groups + tail [12, 13, 14]), with one missing group_id=-1.
+    req_ids = torch.tensor([batch, 0, -1, 0], dtype=torch.int64, device=device)
+    query_pos = torch.tensor([10, -2, 15, 14], dtype=torch.int64, device=device)
+    seq_lens = torch.tensor([20, 20], dtype=torch.int32, device=device)
+
+    expected_row3 = torch.full((width,), -1, dtype=torch.int32, device=device)
+    # Two valid groups (0, 2) + one missing group (-1) + tail [12, 13, 14] at slots 12..14.
+    expected_row3[0:4] = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+    expected_row3[4:8] = torch.tensor([8, 9, 10, 11], dtype=torch.int32, device=device)
+    expected_row3[8:12] = -1
+    expected_row3[12:15] = torch.tensor([12, 13, 14], dtype=torch.int32, device=device)
+
+    # 1. _merge_and_expand_isoindex_2_kernel (TP2 fused merge+expand)
+    gathered2 = torch.full((rows, 4 * topk), -1, dtype=torch.int32, device=device)
+    # Place valid groups 0 and 2 on rank 0 for row 3; remaining entries stay -1.
+    gathered2[3, 0] = 0x40000000  # positive orderable score
+    gathered2[3, 1] = 0x3F800000
+    gathered2[3, topk + 0] = 0
+    gathered2[3, topk + 1] = 2
+    sel2 = torch.full((rows, width), 77, dtype=torch.int32, device=device)
+    qsa_sharded._merge_and_expand_isoindex_2_kernel[(rows,)](
+        gathered2, req_ids, query_pos, seq_lens, sel2, sel2.stride(0),
+        BATCH=batch, TOPK=topk, COMPRESS_RATIO=4, SELECTION_WIDTH=width, num_warps=8,
+    )
+    torch.cuda.synchronize(device)
+    assert (sel2[:3] == -1).all()
+    assert torch.equal(sel2[3], expected_row3)
+
+    # 2. _expand_isoindex_groups_kernel (TP4 expand)
+    merged = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    merged[3, 0] = 0
+    merged[3, 1] = 2
+    sel4 = torch.full((rows, width), 77, dtype=torch.int32, device=device)
+    qsa_sharded._expand_isoindex_groups_kernel[(rows,)](
+        merged, req_ids, query_pos, seq_lens, sel4, merged.stride(0), sel4.stride(0),
+        BATCH=batch, GROUP_BUDGET=topk, COMPRESS_RATIO=4, SELECTION_WIDTH=width,
+        BLOCK_W=triton.next_power_of_2(width), num_warps=8,
+    )
+    torch.cuda.synchronize(device)
+    assert (sel4[:3] == -1).all()
+    assert torch.equal(sel4[3], expected_row3)
+
+    # 3. _expand_row_split_groups_kernel (row-split expand)
+    row_tokens = 64
+    r_req = torch.full((row_tokens,), -1, dtype=torch.int64, device=device)
+    r_pos = torch.full((row_tokens,), -1, dtype=torch.int64, device=device)
+    r_req[:4].copy_(req_ids)
+    r_pos[:4].copy_(query_pos)
+    gathered_row = torch.full((32, 2 * topk), -1, dtype=torch.int32, device=device)
+    gathered_row[3, 0] = 0
+    gathered_row[3, 1] = 2
+    sel_row = torch.full((row_tokens, width), 77, dtype=torch.int32, device=device)
+    qsa_sharded._expand_row_split_groups_kernel[(row_tokens,)](
+        gathered_row, r_req, r_pos, seq_lens, sel_row,
+        gathered_row.stride(0), sel_row.stride(0),
+        BATCH=batch, WORLD=2, ROW_BLOCK=32, GROUP_BUDGET=topk,
+        COMPRESS_RATIO=4, SELECTION_WIDTH=width, num_warps=8,
+    )
+    torch.cuda.synchronize(device)
+    assert (sel_row[:3] == -1).all()
+    assert torch.equal(sel_row[3], expected_row3)
+    assert (sel_row[4:] == -1).all()
